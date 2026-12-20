@@ -1,0 +1,82 @@
+import dotenv from "dotenv";
+
+dotenv.config({ quiet: true });
+
+const requiredEnvVars = [
+  "NODE_ENV",
+  "PORT",
+  "MONGODB_URI",
+  "JWT_SECRET",
+  "JWT_EXPIRES_IN",
+  "JWT_REFRESH_SECRET",
+  "JWT_REFRESH_EXPIRES_IN",
+];
+
+requiredEnvVars.forEach((key) => {
+  if (!process.env[key]) {
+    console.error(`❌ Missing required env variable: ${key}`);
+    process.exit(1);
+  }
+});
+
+const DEFAULT_CORS_ORIGINS = [
+  "http://localhost:4200",
+  "http://localhost:3500",
+  "http://localhost:5173",
+  "http://localhost:4173",
+  "http://localhost:3000",
+  "https://jervix.com",
+  "https://www.jervix.com",
+  "https://one.jervix.com",
+];
+
+const parseOrigins = (raw) => {
+  if (!raw || !raw.trim()) return DEFAULT_CORS_ORIGINS;
+  return raw
+    .split(",")
+    .map((origin) => origin.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+};
+
+const parseBoolean = (value, fallback = false) => {
+  if (value === undefined || value === null || value === "") return fallback;
+  return String(value).trim().toLowerCase() === "true";
+};
+
+export const env = {
+  nodeEnv: process.env.NODE_ENV,
+  port: Number.parseInt(process.env.PORT, 10) || 4000,
+  mongoUri: process.env.MONGODB_URI,
+  mongoMaxPoolSize: Number.parseInt(process.env.MONGODB_MAX_POOL_SIZE || "10", 10),
+  mongoMinPoolSize: Number.parseInt(process.env.MONGODB_MIN_POOL_SIZE || "2", 10),
+
+  corsOrigins: parseOrigins(process.env.CORS_ORIGINS),
+
+  jwtSecret: process.env.JWT_SECRET,
+  jwtExpiresIn: process.env.JWT_EXPIRES_IN,
+  jwtRefreshSecret: process.env.JWT_REFRESH_SECRET,
+  jwtRefreshExpiresIn: process.env.JWT_REFRESH_EXPIRES_IN,
+  jwtRememberRefreshExpiresIn: process.env.JWT_REMEMBER_REFRESH_EXPIRES_IN || "30d",
+  jwtIssuer: "jervix-campaign-api",
+  jwtAudience: "jervix-campaign-app",
+
+  cookieSecure: parseBoolean(
+    process.env.COOKIE_SECURE,
+    process.env.NODE_ENV === "production",
+  ),
+  cookieSameSite: process.env.COOKIE_SAME_SITE || "lax",
+
+  includeLegacyLeads: parseBoolean(process.env.INCLUDE_LEGACY_LEADS, false),
+  legacyLeadsAdminEmail: (process.env.LEGACY_LEADS_ADMIN_EMAIL || "admin@jervix.com")
+    .trim()
+    .toLowerCase(),
+
+  frontendOrigin: (
+    process.env.FRONTEND_ORIGIN
+    || process.env.FRONTEND_URL
+    || "http://localhost:5173"
+  )
+    .trim()
+    .replace(/\/+$/, ""),
+  unsubscribeSecret: (process.env.UNSUBSCRIBE_SECRET || process.env.JWT_SECRET).trim(),
+};

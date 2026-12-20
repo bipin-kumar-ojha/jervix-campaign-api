@@ -1,0 +1,63 @@
+import mongoose from "mongoose";
+
+const campaignLeadSchema = new mongoose.Schema(
+  {
+    ownerId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      index: true,
+    },
+
+    name: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+
+    email: {
+      type: String,
+      required: true,
+      lowercase: true,
+      trim: true,
+    },
+
+    businessName: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+
+    source: {
+      type: String,
+      trim: true,
+      default: "Manual Entry",
+    },
+
+    unsubscribed: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+
+    unsubscribedAt: {
+      type: Date,
+      default: null,
+    },
+
+    unsubscribeReason: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+  },
+  {
+    timestamps: true,
+  },
+);
+
+campaignLeadSchema.index({ ownerId: 1, email: 1 }, { unique: true });
+campaignLeadSchema.index({ ownerId: 1, createdAt: -1 });
+
+export const CampaignLead = mongoose.model("CampaignLead", campaignLeadSchema);
+export default CampaignLead;

@@ -1,0 +1,792 @@
+import mongoose from "mongoose";
+import CampaignLead from "../models/campaignLead.model.js";
+import EmailTemplate from "../models/emailTemplate.model.js";
+import EmailCampaign from "../models/emailCampaign.model.js";
+import WebsiteLead from "../models/websiteLead.model.js";
+import Partner from "../models/partner.model.js";
+import { env } from "../config/env.js";
+import { asyncHandler } from "../utils/asyncHandler.js";
+import { ApiError } from "../utils/ApiError.js";
+import { sendEmail } from "../services/mail.service.js";
+import { logAudit } from "../services/audit.service.js";
+import {
+  buildUnsubscribeUrl,
+  createUnsubscribeToken,
+  verifyUnsubscribeToken,
+} from "../utils/unsubscribe.util.js";
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const BATCH_SIZE = 5;
+
+const DEFAULT_PROMO_TEMPLATE = {
+  name: "Free Single-Page Website – Valid till 31st Dec 2026",
+  subject: "Claim a Free Single-Page Website for {{business_name}} – Valid till 31st Dec 2026",
+  isDefault: true,
+  htmlContent: `
+<div style="margin:0;padding:0;background:#f4f6fb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table width="600" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border-radius:12px;border:1px solid #e5e7eb;overflow:hidden;">
+          <tr>
+            <td style="background:#14213d;padding:24px 32px;color:#ffffff;">
+              <div style="font-size:12px;letter-spacing:1.2px;text-transform:uppercase;color:#93c5fd;font-weight:600;">Jervix Technologies • Limited Year-End Offer</div>
+              <h1 style="margin:8px 0 0;font-size:22px;line-height:1.35;color:#ffffff;">Free Single-Page Website for {{business_name}}</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:28px 32px;color:#1f2937;font-size:15px;line-height:1.65;">
+              <p style="margin:0 0 16px;">Hi {{name}},</p>
+              <p style="margin:0 0 16px;">
+                We are helping growth-focused teams like <strong>{{business_name}}</strong> launch a high-converting online presence at zero development cost.
+                Claim a custom-designed, mobile-responsive single-page website built by the <strong>Jervix Technologies</strong> engineering team — valid till <strong>31st Dec 2026</strong>.
+              </p>
+              <table width="100%" cellpadding="0" cellspacing="0" style="margin:20px 0;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:16px 20px;">
+                <tr>
+                  <td style="font-size:14px;color:#334155;line-height:1.7;">
+                    • Modern custom UI tailored to {{business_name}}<br/>
+                    • Lead capture form &amp; WhatsApp CTA integration<br/>
+                    • Fast, SEO-ready launch with zero upfront design fee
+                  </td>
+                </tr>
+              </table>
+              <p style="margin:24px 0;">
+                <a href="https://www.jervix.com" style="display:inline-block;padding:12px 24px;background:#2457f5;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;font-size:14px;">
+                  Claim Your Free Website Preview
+                </a>
+              </p>
+              <p style="margin:0;color:#4b5563;font-size:14px;">
+                Warm regards,<br/>
+                <strong>Jervix Technologies</strong><br/>
+                <a href="https://www.jervix.com" style="color:#2457f5;text-decoration:none;">www.jervix.com</a>
+              </p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:16px 32px;background:#f9fafb;border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;">
+              Offer valid till 31st Dec 2026. Reply to this email if you would like to schedule a quick walkthrough.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</div>
+  `.trim(),
+};
+
+const trimString = (value) => (typeof value === "string" ? value.trim() : "");
+
+const escapeHtml = (value = "") =>
+  String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+
+export const applyMergeTags = (
+  text = "",
+  { name, businessName, unsubscribeUrl } = {},
+  { escapeHtmlValues = false } = {},
+) => {
+  const safeName = trimString(name) || "Partner";
+  const safeBusinessName = trimString(businessName) || "Your Business";
+  const safeUnsubscribeUrl = trimString(unsubscribeUrl) || buildUnsubscribeUrl();
+
+  const nameValue = escapeHtmlValues ? escapeHtml(safeName) : safeName;
+  const businessValue = escapeHtmlValues ? escapeHtml(safeBusinessName) : safeBusinessName;
+  const unsubscribeValue = escapeHtmlValues ? escapeHtml(safeUnsubscribeUrl) : safeUnsubscribeUrl;
+
+  return String(text)
+    .replace(/\{\{\s*name\s*\}\}/gi, () => nameValue)
+    .replace(/\{\{\s*business_name\s*\}\}/gi, () => businessValue)
+    .replace(/\{\{\s*unsubscribe_url\s*\}\}/gi, () => unsubscribeValue);
+};
+
+const buildUnsubscribeHeaders = (unsubscribeUrl) => ({
+  "List-Unsubscribe": `<${unsubscribeUrl}>`,
+  "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+});
+
+const resolveSenderConfig = (body = {}, user = null) => {
+  const senderName = trimString(body.senderName)
+    || trimString(user?.defaultSenderName)
+    || trimString(user?.companyName)
+    || process.env.BREVO_FROM_NAME?.trim()
+    || "Jervix Technologies";
+
+  const explicitEmail = trimString(body.senderEmail).toLowerCase();
+  const userDefaultEmail = trimString(user?.defaultSenderEmail).toLowerCase();
+  const envDefaultEmail = process.env.BREVO_FROM_EMAIL?.trim().toLowerCase()
+    || process.env.MAIL_FROM?.trim().toLowerCase()
+    || "info@jervix.com";
+
+  const senderEmail = explicitEmail || userDefaultEmail || envDefaultEmail;
+  const useCustomFrom = Boolean(explicitEmail || userDefaultEmail);
+
+  return {
+    senderName,
+    senderEmail,
+    from: useCustomFrom ? { email: senderEmail, name: senderName } : undefined,
+    fromName: senderName,
+    replyTo: senderEmail,
+  };
+};
+
+const isLegacyLeadsUser = (user) => {
+  if (!env.includeLegacyLeads) return false;
+  const email = trimString(user?.email).toLowerCase();
+  return user?.role === "admin" || (email && email === env.legacyLeadsAdminEmail);
+};
+
+const serializeLead = (lead) => ({
+  id: String(lead._id),
+  _id: lead._id,
+  name: trimString(lead.name),
+  email: trimString(lead.email).toLowerCase(),
+  businessName: trimString(lead.businessName),
+  source: trimString(lead.source) || "Manual Entry",
+  unsubscribed: Boolean(lead.unsubscribed),
+  unsubscribedAt: lead.unsubscribedAt || null,
+  unsubscribeReason: trimString(lead.unsubscribeReason),
+  createdAt: lead.createdAt || null,
+});
+
+const serializeTemplate = (template) => ({
+  id: String(template._id),
+  _id: template._id,
+  name: template.name,
+  subject: template.subject,
+  htmlContent: template.htmlContent,
+  isDefault: Boolean(template.isDefault),
+  createdBy: template.createdBy ?? template.ownerId ?? null,
+  createdAt: template.createdAt,
+  updatedAt: template.updatedAt,
+});
+
+const serializeCampaign = (campaign) => ({
+  id: String(campaign._id),
+  _id: campaign._id,
+  campaignTitle: campaign.campaignTitle,
+  senderName: campaign.senderName,
+  senderEmail: campaign.senderEmail,
+  subject: campaign.subject,
+  htmlContent: campaign.htmlContent,
+  total: campaign.total,
+  sent: campaign.sent,
+  failed: campaign.failed,
+  skipped: campaign.skipped ?? 0,
+  status: campaign.status,
+  recipients: campaign.recipients || [],
+  sentAt: campaign.sentAt,
+  date: campaign.sentAt || campaign.createdAt,
+  createdAt: campaign.createdAt,
+  updatedAt: campaign.updatedAt,
+});
+
+/* ---------- Leads / Contacts ---------- */
+
+export const getCampaignLeads = asyncHandler(async (req, res) => {
+  const ownerId = req.user._id;
+  const includeLegacy = isLegacyLeadsUser(req.user);
+
+  const [workspaceLeads, websiteLeads, partners] = await Promise.all([
+    CampaignLead.find({ ownerId })
+      .select("name email businessName source unsubscribed unsubscribedAt unsubscribeReason createdAt")
+      .sort({ createdAt: -1 })
+      .lean(),
+    includeLegacy
+      ? WebsiteLead.find({})
+          .select("name email organizationName leadType source createdAt")
+          .sort({ createdAt: -1 })
+          .lean()
+      : Promise.resolve([]),
+    includeLegacy
+      ? Partner.find({})
+          .select("contactName businessEmail companyName source createdAt")
+          .sort({ createdAt: -1 })
+          .lean()
+      : Promise.resolve([]),
+  ]);
+
+  const combined = [
+    ...workspaceLeads.map((lead) => ({
+      _id: lead._id,
+      name: trimString(lead.name),
+      email: trimString(lead.email).toLowerCase(),
+      businessName: trimString(lead.businessName),
+      source: trimString(lead.source) || "Manual Entry",
+      unsubscribed: Boolean(lead.unsubscribed),
+      unsubscribedAt: lead.unsubscribedAt || null,
+      unsubscribeReason: trimString(lead.unsubscribeReason),
+      createdAt: lead.createdAt ? new Date(lead.createdAt).getTime() : 0,
+      createdAtIso: lead.createdAt || null,
+    })),
+    ...websiteLeads.map((lead) => ({
+      _id: lead._id,
+      name: trimString(lead.name),
+      email: trimString(lead.email).toLowerCase(),
+      businessName: trimString(lead.organizationName),
+      source: trimString(lead.leadType || lead.source) || "website_lead",
+      unsubscribed: false,
+      unsubscribedAt: null,
+      unsubscribeReason: "",
+      createdAt: lead.createdAt ? new Date(lead.createdAt).getTime() : 0,
+      createdAtIso: lead.createdAt || null,
+    })),
+    ...partners.map((partner) => ({
+      _id: partner._id,
+      name: trimString(partner.contactName),
+      email: trimString(partner.businessEmail).toLowerCase(),
+      businessName: trimString(partner.companyName),
+      source: trimString(partner.source) || "partner",
+      unsubscribed: false,
+      unsubscribedAt: null,
+      unsubscribeReason: "",
+      createdAt: partner.createdAt ? new Date(partner.createdAt).getTime() : 0,
+      createdAtIso: partner.createdAt || null,
+    })),
+  ].sort((a, b) => b.createdAt - a.createdAt);
+
+  const seenEmails = new Set();
+  const data = [];
+
+  for (const item of combined) {
+    if (!item.email || seenEmails.has(item.email)) continue;
+    seenEmails.add(item.email);
+    data.push({
+      id: String(item._id),
+      _id: item._id,
+      name: item.name,
+      email: item.email,
+      businessName: item.businessName,
+      source: item.source,
+      unsubscribed: Boolean(item.unsubscribed),
+      unsubscribedAt: item.unsubscribedAt || null,
+      unsubscribeReason: item.unsubscribeReason || "",
+      ...(item.createdAtIso ? { createdAt: item.createdAtIso } : {}),
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    data,
+  });
+});
+
+export const createCampaignLead = asyncHandler(async (req, res) => {
+  const ownerId = req.user._id;
+  const name = trimString(req.body.name);
+  const email = trimString(req.body.email).toLowerCase();
+  const businessName = trimString(req.body.businessName);
+  const source = trimString(req.body.source) || "Manual Entry";
+
+  if (!EMAIL_REGEX.test(email)) {
+    throw new ApiError(400, "Valid email is required");
+  }
+
+  const existing = await CampaignLead.findOne({ ownerId, email }).lean();
+  if (existing) {
+    throw new ApiError(409, `A contact with email "${email}" already exists.`);
+  }
+
+  const lead = await CampaignLead.create({
+    ownerId,
+    name,
+    email,
+    businessName,
+    source,
+  });
+
+  res.status(201).json({
+    success: true,
+    message: "Contact created successfully.",
+    data: serializeLead(lead),
+  });
+});
+
+export const deleteCampaignLead = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new ApiError(400, "Invalid lead ID");
+  }
+
+  const deleted = await CampaignLead.findOneAndDelete({
+    _id: id,
+    ownerId: req.user._id,
+  });
+
+  if (!deleted) {
+    throw new ApiError(404, "Contact not found");
+  }
+
+  res.status(200).json({
+    success: true,
+    message: "Contact deleted.",
+  });
+});
+
+export const unsubscribeCampaignLead = asyncHandler(async (req, res) => {
+  const email = trimString(req.body.email).toLowerCase();
+  const token = trimString(req.body.token);
+  const campaignId = trimString(req.body.campaignId);
+  const reason = trimString(req.body.reason);
+
+  if (!EMAIL_REGEX.test(email)) {
+    throw new ApiError(400, "Valid email is required");
+  }
+
+  let scopedOwnerId = null;
+
+  if (token) {
+    const tokenPayload = verifyUnsubscribeToken(token);
+    if (!tokenPayload || tokenPayload.email !== email) {
+      throw new ApiError(400, "Invalid unsubscribe token");
+    }
+    scopedOwnerId = tokenPayload.ownerId;
+  } else if (campaignId && mongoose.Types.ObjectId.isValid(campaignId)) {
+    const campaign = await EmailCampaign.findById(campaignId).select("ownerId").lean();
+    if (campaign?.ownerId) {
+      scopedOwnerId = String(campaign.ownerId);
+    }
+  }
+
+  const now = new Date();
+  const updateFields = {
+    unsubscribed: true,
+    unsubscribedAt: now,
+    unsubscribeReason: reason,
+  };
+
+  if (scopedOwnerId) {
+    await CampaignLead.findOneAndUpdate(
+      { ownerId: scopedOwnerId, email },
+      {
+        $set: updateFields,
+        $setOnInsert: {
+          ownerId: scopedOwnerId,
+          email,
+          name: "",
+          businessName: "",
+          source: "Unsubscribe",
+        },
+      },
+      { upsert: true, new: true },
+    );
+  } else {
+    await CampaignLead.updateMany(
+      { email },
+      { $set: updateFields },
+    );
+  }
+
+  await logAudit({
+    userId: scopedOwnerId && mongoose.Types.ObjectId.isValid(scopedOwnerId) ? scopedOwnerId : null,
+    action: "CAMPAIGN_UNSUBSCRIBED",
+    resource: "CampaignLead",
+    metadata: { email, campaignId: campaignId || null, reason: reason || null },
+    req,
+  });
+
+  res.status(200).json({
+    success: true,
+    message: `${email} has been unsubscribed from future email campaigns.`,
+  });
+});
+
+/* ---------- Email Templates ---------- */
+
+export const getEmailTemplates = asyncHandler(async (req, res) => {
+  const ownerId = req.user._id;
+  const count = await EmailTemplate.countDocuments({ ownerId });
+
+  if (count === 0) {
+    await EmailTemplate.create({
+      ...DEFAULT_PROMO_TEMPLATE,
+      ownerId,
+      createdBy: ownerId,
+    });
+  }
+
+  const templates = await EmailTemplate.find({ ownerId })
+    .sort({ isDefault: -1, updatedAt: -1 })
+    .lean();
+
+  res.status(200).json({
+    success: true,
+    data: templates.map(serializeTemplate),
+  });
+});
+
+export const getEmailTemplateById = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new ApiError(400, "Invalid template ID");
+  }
+
+  const template = await EmailTemplate.findOne({
+    _id: id,
+    ownerId: req.user._id,
+  }).lean();
+
+  if (!template) {
+    throw new ApiError(404, "Template not found");
+  }
+
+  res.status(200).json({
+    success: true,
+    data: serializeTemplate(template),
+  });
+});
+
+export const createEmailTemplate = asyncHandler(async (req, res) => {
+  const name = trimString(req.body.name);
+  const subject = trimString(req.body.subject);
+  const htmlContent = typeof req.body.htmlContent === "string" ? req.body.htmlContent.trim() : "";
+
+  if (!name || !subject || !htmlContent) {
+    throw new ApiError(400, "name, subject, and htmlContent are required");
+  }
+
+  const template = await EmailTemplate.create({
+    ownerId: req.user._id,
+    name,
+    subject,
+    htmlContent,
+    isDefault: false,
+    createdBy: req.user._id,
+  });
+
+  res.status(201).json({
+    success: true,
+    message: "Template saved successfully.",
+    data: serializeTemplate(template),
+  });
+});
+
+export const updateEmailTemplate = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new ApiError(400, "Invalid template ID");
+  }
+
+  const name = trimString(req.body.name);
+  const subject = trimString(req.body.subject);
+  const htmlContent = typeof req.body.htmlContent === "string" ? req.body.htmlContent.trim() : "";
+
+  if (!name || !subject || !htmlContent) {
+    throw new ApiError(400, "name, subject, and htmlContent are required");
+  }
+
+  const template = await EmailTemplate.findOneAndUpdate(
+    { _id: id, ownerId: req.user._id },
+    { $set: { name, subject, htmlContent } },
+    { new: true, runValidators: true },
+  );
+
+  if (!template) {
+    throw new ApiError(404, "Template not found");
+  }
+
+  res.status(200).json({
+    success: true,
+    message: "Template updated successfully.",
+    data: serializeTemplate(template),
+  });
+});
+
+export const deleteEmailTemplate = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new ApiError(400, "Invalid template ID");
+  }
+
+  const template = await EmailTemplate.findOne({
+    _id: id,
+    ownerId: req.user._id,
+  });
+
+  if (!template) {
+    throw new ApiError(404, "Template not found");
+  }
+
+  if (template.isDefault === true) {
+    throw new ApiError(400, "Default template cannot be deleted");
+  }
+
+  await EmailTemplate.findOneAndDelete({
+    _id: id,
+    ownerId: req.user._id,
+  });
+
+  res.status(200).json({
+    success: true,
+    message: "Template deleted.",
+  });
+});
+
+/* ---------- Test Email, Campaign Dispatch & History ---------- */
+
+export const sendTestCampaignEmail = asyncHandler(async (req, res) => {
+  const testEmail = trimString(req.body.testEmail).toLowerCase();
+  const subject = trimString(req.body.subject);
+  const htmlContent = typeof req.body.htmlContent === "string" ? req.body.htmlContent : "";
+
+  if (!EMAIL_REGEX.test(testEmail)) {
+    throw new ApiError(400, "Valid testEmail is required");
+  }
+  if (!subject || !htmlContent.trim()) {
+    throw new ApiError(400, "subject and htmlContent are required");
+  }
+
+  const sampleUnsubscribeUrl = buildUnsubscribeUrl({
+    email: testEmail,
+    token: createUnsubscribeToken({ email: testEmail, ownerId: req.user._id, campaignId: "test" }),
+    campaignId: "test",
+  });
+  const sampleContext = {
+    name: "Rohan Verma",
+    businessName: "FinScale Labs",
+    unsubscribeUrl: sampleUnsubscribeUrl,
+  };
+  const mergedSubject = applyMergeTags(subject, sampleContext);
+  const mergedHtml = applyMergeTags(htmlContent, sampleContext, { escapeHtmlValues: true });
+  const sender = resolveSenderConfig(req.body, req.user);
+
+  await sendEmail({
+    to: testEmail,
+    from: sender.from,
+    fromName: sender.fromName,
+    replyTo: sender.replyTo,
+    subject: mergedSubject,
+    html: mergedHtml,
+    headers: buildUnsubscribeHeaders(sampleUnsubscribeUrl),
+  });
+
+  await logAudit({
+    userId: req.user._id,
+    action: "CAMPAIGN_TEST_SENT",
+    resource: "EmailCampaign",
+    metadata: { testEmail, senderEmail: sender.senderEmail },
+    req,
+  });
+
+  res.status(200).json({
+    success: true,
+    message: `Test email sent successfully to ${testEmail}`,
+  });
+});
+
+export const launchEmailCampaign = asyncHandler(async (req, res) => {
+  const campaignTitle = trimString(req.body.campaignTitle);
+  const subject = trimString(req.body.subject);
+  const htmlContent = typeof req.body.htmlContent === "string" ? req.body.htmlContent : "";
+  const rawRecipients = Array.isArray(req.body.recipients) ? req.body.recipients : [];
+
+  if (!campaignTitle || !subject || !htmlContent.trim()) {
+    throw new ApiError(400, "campaignTitle, subject, and htmlContent are required");
+  }
+
+  const validRecipients = [];
+  const seenEmails = new Set();
+
+  for (const item of rawRecipients) {
+    const email = trimString(item?.email).toLowerCase();
+    if (!EMAIL_REGEX.test(email) || seenEmails.has(email)) continue;
+    seenEmails.add(email);
+    validRecipients.push({
+      name: trimString(item?.name),
+      email,
+      businessName: trimString(item?.businessName),
+      status: "Queued",
+      detail: "",
+    });
+  }
+
+  if (validRecipients.length === 0) {
+    throw new ApiError(400, "At least one valid recipient email is required");
+  }
+
+  const unsubscribedLeads = await CampaignLead.find({
+    ownerId: req.user._id,
+    email: { $in: validRecipients.map((recipient) => recipient.email) },
+    unsubscribed: true,
+  })
+    .select("email")
+    .lean();
+
+  const unsubscribedEmails = new Set(
+    unsubscribedLeads.map((lead) => trimString(lead.email).toLowerCase()).filter(Boolean),
+  );
+
+  const sender = resolveSenderConfig(req.body, req.user);
+
+  const campaign = await EmailCampaign.create({
+    ownerId: req.user._id,
+    campaignTitle,
+    senderName: sender.senderName,
+    senderEmail: sender.senderEmail,
+    subject,
+    htmlContent,
+    total: validRecipients.length,
+    sent: 0,
+    failed: 0,
+    skipped: 0,
+    status: "Sending",
+    recipients: validRecipients,
+    sentAt: new Date(),
+    createdBy: req.user._id,
+  });
+
+  let sentCount = 0;
+  let failedCount = 0;
+  let skippedCount = 0;
+  const updatedRecipients = [...validRecipients];
+  const deliverableEntries = [];
+
+  for (let index = 0; index < validRecipients.length; index += 1) {
+    const recipient = validRecipients[index];
+    if (unsubscribedEmails.has(recipient.email)) {
+      skippedCount += 1;
+      updatedRecipients[index] = {
+        ...recipient,
+        status: "Skipped",
+        detail: "Skipped: recipient unsubscribed",
+      };
+    } else {
+      deliverableEntries.push({ recipient, index });
+    }
+  }
+
+  for (let i = 0; i < deliverableEntries.length; i += BATCH_SIZE) {
+    const batch = deliverableEntries.slice(i, i + BATCH_SIZE);
+
+    await Promise.all(
+      batch.map(async ({ recipient, index }) => {
+        const unsubscribeToken = createUnsubscribeToken({
+          email: recipient.email,
+          ownerId: req.user._id,
+          campaignId: campaign._id,
+        });
+        const unsubscribeUrl = buildUnsubscribeUrl({
+          email: recipient.email,
+          token: unsubscribeToken,
+          campaignId: campaign._id,
+        });
+        const mergeContext = {
+          name: recipient.name,
+          businessName: recipient.businessName,
+          unsubscribeUrl,
+        };
+        const mergedSubject = applyMergeTags(subject, mergeContext);
+        const mergedHtml = applyMergeTags(htmlContent, mergeContext, { escapeHtmlValues: true });
+
+        try {
+          await sendEmail({
+            to: recipient.email,
+            from: sender.from,
+            fromName: sender.fromName,
+            replyTo: sender.replyTo,
+            subject: mergedSubject,
+            html: mergedHtml,
+            headers: buildUnsubscribeHeaders(unsubscribeUrl),
+          });
+          sentCount += 1;
+          updatedRecipients[index] = {
+            ...recipient,
+            status: "Sent",
+            detail: "Delivered",
+          };
+        } catch (error) {
+          failedCount += 1;
+          updatedRecipients[index] = {
+            ...recipient,
+            status: "Failed",
+            detail:
+              error?.response?.body?.errors?.[0]?.message
+              || error?.message
+              || "Delivery failed",
+          };
+        }
+      }),
+    );
+  }
+
+  const completedAt = new Date();
+  const updatedCampaign = await EmailCampaign.findByIdAndUpdate(
+    campaign._id,
+    {
+      sent: sentCount,
+      failed: failedCount,
+      skipped: skippedCount,
+      status: "Completed",
+      recipients: updatedRecipients,
+      sentAt: completedAt,
+    },
+    { new: true },
+  );
+
+  await logAudit({
+    userId: req.user._id,
+    action: "CAMPAIGN_DISPATCHED",
+    resource: "EmailCampaign",
+    resourceId: campaign._id,
+    metadata: {
+      campaignTitle,
+      total: validRecipients.length,
+      sent: sentCount,
+      failed: failedCount,
+      skipped: skippedCount,
+    },
+    req,
+  });
+
+  const payload = updatedCampaign || {
+    ...(campaign.toObject ? campaign.toObject() : campaign),
+    sent: sentCount,
+    failed: failedCount,
+    skipped: skippedCount,
+    status: "Completed",
+    recipients: updatedRecipients,
+    sentAt: completedAt,
+  };
+
+  res.status(201).json({
+    success: true,
+    message: "Campaign dispatched.",
+    data: serializeCampaign(payload),
+  });
+});
+
+export const getCampaignHistory = asyncHandler(async (req, res) => {
+  const campaigns = await EmailCampaign.find({ ownerId: req.user._id })
+    .sort({ createdAt: -1 })
+    .lean();
+
+  res.status(200).json({
+    success: true,
+    data: campaigns.map(serializeCampaign),
+  });
+});
+
+export const getCampaignHistoryById = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new ApiError(400, "Invalid campaign ID");
+  }
+
+  const campaign = await EmailCampaign.findOne({
+    _id: id,
+    ownerId: req.user._id,
+  }).lean();
+
+  if (!campaign) {
+    throw new ApiError(404, "Campaign not found");
+  }
+
+  res.status(200).json({
+    success: true,
+    data: serializeCampaign(campaign),
+  });
+});

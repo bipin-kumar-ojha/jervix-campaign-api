@@ -1,1 +1,87 @@
 # jervix-campaign-api
+
+Standalone backend API for **Jervix Email Campaign Studio** (`jervix-campaign-ui`), extracted from `jervixOne_api` with multi-tenant workspace isolation and full auth support (`register`, `login`, `me`, `profile`, `refresh`, `logout`).
+
+## Quick Start
+
+```bash
+npm install
+cp .env.example .env
+# Fill in MONGODB_URI, JWT secrets, and Brevo / SMTP credentials in .env
+npm run db:create-indexes
+npm run dev
+```
+
+Default port is `4000` (`http://localhost:4000`).
+
+## Environment Variables
+
+See [.env.example](./.env.example).
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `NODE_ENV` | Yes | `development` / `production` / `test` |
+| `PORT` | Yes | HTTP port (default `4000`) |
+| `MONGODB_URI` | Yes | MongoDB connection URI (recommend a dedicated DB like `jervix_campaign_db`) |
+| `CORS_ORIGINS` | No | Comma-separated allowed browser origins |
+| `JWT_SECRET` | Yes | Signing secret for access tokens (`HS256`) |
+| `JWT_EXPIRES_IN` | Yes | Access token TTL (e.g. `24h`) |
+| `JWT_REFRESH_SECRET` | Yes | Signing secret for refresh tokens (`HS256`) |
+| `JWT_REFRESH_EXPIRES_IN` | Yes | Refresh token TTL when `rememberMe` is `false` (e.g. `7d`) |
+| `JWT_REMEMBER_REFRESH_EXPIRES_IN` | No | Refresh token TTL when `rememberMe` is `true` (default `30d`) |
+| `COOKIE_SECURE` | No | Defaults to `true` when `NODE_ENV=production` |
+| `COOKIE_SAME_SITE` | No | Cookie `SameSite` policy (default `lax`) |
+| `BREVO_API_KEY` | No* | Primary transactional email provider (Brevo v3 REST API) |
+| `BREVO_FROM_EMAIL` | No* | Verified default Brevo sender email |
+| `BREVO_FROM_NAME` | No | Default sender display name |
+| `MAIL_HOST` / `MAIL_PORT` / `MAIL_USER` / `MAIL_PASS` / `MAIL_SECURE` / `MAIL_FROM` | No* | Nodemailer SMTP fallback (or primary if Brevo is unset) |
+| `MAIL_REPLY_TO` | No | Default reply-to address (fallback `support@jervix.com`) |
+| `INCLUDE_LEGACY_LEADS` | No | Set `true` to merge read-only `websiteleads` & `partners` from `jervixOne_api` for the admin account |
+| `LEGACY_LEADS_ADMIN_EMAIL` | No | Admin email allowed to view merged legacy leads (default `admin@jervix.com`) |
+
+\*At least one of Brevo or SMTP plus a default sender (`BREVO_FROM_EMAIL` / `MAIL_FROM`) is required to send emails.
+
+## API Endpoints
+
+### Health
+- `GET /` — Service banner
+- `GET /health` — Health check JSON
+
+### Auth (`/api/v1/auth` and `/api/auth`)
+- `POST /register` — Create account & workspace (`name`, `companyName` / `organizationName`, `email`, `password`)
+- `POST /login` — Authenticate (`email`, `password`, optional `rememberMe`)
+- `POST /refresh` — Rotate access/refresh tokens (body `refreshToken` or cookie)
+- `GET /me` — Current authenticated user profile
+- `PUT /profile` — Update `name`, `companyName`, `defaultSenderName`, `defaultSenderEmail`
+- `POST /logout` — Revoke tokens & clear auth cookies
+
+All auth endpoints support both `Authorization: Bearer <token>` and HTTP-only cookies.
+
+### Campaigns (`/api/v1/campaigns` and `/api/campaigns`)
+- `POST /unsubscribe` — **Public (no auth)**. Accepts `{ email, token?, campaignId?, reason? }`, marks matching contact(s) as `unsubscribed: true`
+- `GET /leads` — List workspace contacts including `unsubscribed`, `unsubscribedAt`, `unsubscribeReason` (optionally merges legacy `WebsiteLead` & `Partner` for configured admin when `INCLUDE_LEGACY_LEADS=true`)
+- `POST /leads` — Create contact (`name`, `email`, `businessName`, `source`)
+- `DELETE /leads/:id` — Delete contact
+- `GET /templates` — List templates (auto-seeds default promo template if empty)
+- `GET /templates/:id` — Get single template
+- `POST /templates` — Create template (`name`, `subject`, `htmlContent`)
+- `PUT /templates/:id` — Update template
+- `DELETE /templates/:id` — Delete template (protects `isDefault: true`)
+- `POST /test` — Send test email with sample merge tags (`Rohan Verma`, `FinScale Labs`, sample `{{unsubscribe_url}}`) and `List-Unsubscribe` header
+- `POST /send` — Batch-dispatch campaign (batches of 5, deduplicated, skips `unsubscribed: true` contacts with `status: "Skipped"`, merges per-recipient `{{unsubscribe_url}}`, sends `List-Unsubscribe` / `List-Unsubscribe-Post` headers, per-recipient error isolation, 2 MB JSON limit)
+- `GET /history` — List campaign history newest-first
+- `GET /history/:id` — Get single campaign record with recipient delivery logs
+
+## Collection Isolation
+
+To stay safe even if temporarily connected to the same MongoDB database as `jervixOne_api`:
+- Users are stored in `campaign_users` (does not collide with `jervixOne_api`'s `users` collection).
+- Audit logs are stored in `campaign_audit_logs`.
+- Contacts, templates, and campaigns are scoped by `ownerId`.
+
+## Scripts
+
+- `npm run dev` — Start development server with `nodemon`
+- `npm start` — Start production server
+- `npm run db:create-indexes` — Create MongoDB indexes (since `autoIndex: false`)
+- `npm test` — Run test suite (`node --test`)

@@ -1,0 +1,409 @@
+import crypto from "crypto";
+import jwt from "jsonwebtoken";
+import { User } from "../models/user.model.js";
+import { env } from "../config/env.js";
+import { ApiError } from "../utils/ApiError.js";
+import { asyncHandler } from "../utils/asyncHandler.js";
+import { logAudit } from "../services/audit.service.js";
+import { parseCookies } from "../middlewares/auth.middleware.js";
+
+const hashToken = (token) =>
+  crypto.createHash("sha256").update(token).digest("hex");
+
+const formatPublicUser = (user) => ({
+  id: String(user._id),
+  _id: user._id,
+  name: user.name,
+  email: user.email,
+  companyName: user.companyName,
+  role: user.role || "owner",
+  defaultSenderName: user.defaultSenderName || user.companyName || user.name,
+  defaultSenderEmail: user.defaultSenderEmail || user.email,
+  createdAt: user.createdAt,
+});
+
+const signTokens = (user, { rememberMe = true } = {}) => {
+  const accessToken = jwt.sign(
+    {
+      sub: String(user._id),
+      tv: user.tokenVersion,
+      type: "access",
+    },
+    env.jwtSecret,
+    {
+      expiresIn: env.jwtExpiresIn,
+      issuer: env.jwtIssuer,
+      audience: env.jwtAudience,
+      algorithm: "HS256",
+    },
+  );
+
+  const refreshToken = jwt.sign(
+    {
+      sub: String(user._id),
+      type: "refresh",
+      rm: Boolean(rememberMe),
+    },
+    env.jwtRefreshSecret,
+    {
+      expiresIn: rememberMe ? env.jwtRememberRefreshExpiresIn : env.jwtRefreshExpiresIn,
+      issuer: env.jwtIssuer,
+      audience: env.jwtAudience,
+      algorithm: "HS256",
+    },
+  );
+
+  return { accessToken, refreshToken };
+};
+
+const getCookieOptions = ({ rememberMe = true, maxAge } = {}) => ({
+  httpOnly: true,
+  secure: env.cookieSecure,
+  sameSite: env.cookieSameSite,
+  ...(rememberMe && maxAge ? { maxAge } : {}),
+});
+
+const setAuthCookies = (res, { accessToken, refreshToken }, { rememberMe = true } = {}) => {
+  res.cookie(
+    "accessToken",
+    accessToken,
+    getCookieOptions({ rememberMe, maxAge: 24 * 60 * 60 * 1000 }),
+  );
+  res.cookie(
+    "refreshToken",
+    refreshToken,
+    getCookieOptions({ rememberMe, maxAge: 30 * 24 * 60 * 60 * 1000 }),
+  );
+};
+
+const clearAuthCookies = (res) => {
+  const base = {
+    httpOnly: true,
+    secure: env.cookieSecure,
+    sameSite: env.cookieSameSite,
+  };
+  res.clearCookie("accessToken", base);
+  res.clearCookie("refreshToken", base);
+};
+
+export const register = asyncHandler(async (req, res) => {
+  const name = String(req.body.name || "").trim();
+  const companyName = String(req.body.companyName || req.body.organizationName || "").trim();
+  const normalizedEmail = String(req.body.email || "").toLowerCase().trim();
+  const password = String(req.body.password || "");
+
+  if (!name || !companyName || !normalizedEmail || !password) {
+    throw new ApiError(400, "name, companyName, email, and password are required");
+  }
+
+  const existing = await User.findOne({ email: normalizedEmail }).lean();
+  if (existing) {
+    throw new ApiError(409, "An account with this email already exists");
+  }
+
+  const user = await User.create({
+    name,
+    companyName,
+    email: normalizedEmail,
+    password,
+    role: "owner",
+    defaultSenderName: companyName,
+    defaultSenderEmail: normalizedEmail,
+    isActive: true,
+  });
+
+  const tokens = signTokens(user, { rememberMe: true });
+  await User.updateOne(
+    { _id: user._id },
+    {
+      $set: { lastLoginAt: new Date() },
+      $push: {
+        sessions: {
+          token: hashToken(tokens.refreshToken),
+          ip: req.ip,
+          userAgent: req.headers["user-agent"] || "",
+          rememberMe: true,
+        },
+      },
+    },
+  );
+
+  setAuthCookies(res, tokens, { rememberMe: true });
+
+  await logAudit({
+    userId: user._id,
+    action: "USER_REGISTERED",
+    resource: "Auth",
+    resourceId: user._id,
+    metadata: { email: user.email, companyName: user.companyName },
+    req,
+  });
+
+  res.status(201).json({
+    success: true,
+    message: "Account created successfully.",
+    token: tokens.accessToken,
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
+    user: formatPublicUser(user),
+  });
+});
+
+export const login = asyncHandler(async (req, res) => {
+  const normalizedEmail = String(req.body.email || "").toLowerCase().trim();
+  const password = String(req.body.password || "");
+  const rememberMe = req.body.rememberMe !== false;
+
+  const user = await User.findOne({
+    email: normalizedEmail,
+    isActive: true,
+    isDeleted: false,
+  }).select(
+    "+password name email companyName role defaultSenderName defaultSenderEmail " +
+    "tokenVersion loginAttempts lockUntil createdAt",
+  );
+
+  if (!user) {
+    await logAudit({
+      action: "LOGIN_FAILED",
+      resource: "Auth",
+      metadata: { email: normalizedEmail },
+      req,
+    });
+    throw new ApiError(401, "Invalid email or password");
+  }
+
+  if (user.isLocked()) {
+    await logAudit({
+      userId: user._id,
+      action: "ACCOUNT_LOCKED_LOGIN_ATTEMPT",
+      resource: "Auth",
+      req,
+    });
+    throw new ApiError(
+      423,
+      "Account locked due to multiple failed login attempts. Try again later.",
+    );
+  }
+
+  const passwordMatch = await user.comparePassword(password);
+  if (!passwordMatch) {
+    await user.incrementLoginAttempts();
+    await logAudit({
+      userId: user._id,
+      action: "LOGIN_FAILED",
+      resource: "Auth",
+      metadata: { email: normalizedEmail },
+      req,
+    });
+    throw new ApiError(401, "Invalid email or password");
+  }
+
+  const tokens = signTokens(user, { rememberMe });
+  await User.updateOne(
+    { _id: user._id },
+    {
+      $set: {
+        loginAttempts: 0,
+        lockUntil: null,
+        lastLoginAt: new Date(),
+      },
+      $push: {
+        sessions: {
+          token: hashToken(tokens.refreshToken),
+          ip: req.ip,
+          userAgent: req.headers["user-agent"] || "",
+          rememberMe,
+        },
+      },
+    },
+  );
+
+  setAuthCookies(res, tokens, { rememberMe });
+
+  await logAudit({
+    userId: user._id,
+    action: "LOGIN_SUCCESS",
+    resource: "Auth",
+    req,
+  });
+
+  res.status(200).json({
+    success: true,
+    token: tokens.accessToken,
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
+    user: formatPublicUser(user),
+  });
+});
+
+export const me = asyncHandler(async (req, res) => {
+  const user = await User.findOne({
+    _id: req.user._id,
+    isActive: true,
+    isDeleted: false,
+  })
+    .select("name email companyName role defaultSenderName defaultSenderEmail createdAt")
+    .lean();
+
+  if (!user) {
+    throw new ApiError(404, "User not found");
+  }
+
+  res.status(200).json({
+    success: true,
+    user: formatPublicUser(user),
+  });
+});
+
+export const updateProfile = asyncHandler(async (req, res) => {
+  const updates = {};
+
+  if (typeof req.body.name === "string" && req.body.name.trim()) {
+    updates.name = req.body.name.trim();
+  }
+  if (typeof req.body.companyName === "string" && req.body.companyName.trim()) {
+    updates.companyName = req.body.companyName.trim();
+  }
+  if (req.body.defaultSenderName !== undefined) {
+    updates.defaultSenderName = String(req.body.defaultSenderName || "").trim();
+  }
+  if (req.body.defaultSenderEmail !== undefined) {
+    updates.defaultSenderEmail = String(req.body.defaultSenderEmail || "").trim().toLowerCase();
+  }
+
+  if (Object.keys(updates).length === 0) {
+    throw new ApiError(400, "At least one profile field is required");
+  }
+
+  const user = await User.findOneAndUpdate(
+    { _id: req.user._id, isActive: true, isDeleted: false },
+    { $set: updates },
+    { new: true, runValidators: true },
+  )
+    .select("name email companyName role defaultSenderName defaultSenderEmail createdAt")
+    .lean();
+
+  if (!user) {
+    throw new ApiError(404, "User not found");
+  }
+
+  await logAudit({
+    userId: req.user._id,
+    action: "PROFILE_UPDATED",
+    resource: "Auth",
+    resourceId: req.user._id,
+    metadata: { updatedFields: Object.keys(updates) },
+    req,
+  });
+
+  res.status(200).json({
+    success: true,
+    message: "Profile updated successfully.",
+    user: formatPublicUser(user),
+  });
+});
+
+export const refresh = asyncHandler(async (req, res) => {
+  const cookies = parseCookies(req.headers.cookie);
+  const incomingToken = req.body?.refreshToken || cookies.refreshToken;
+
+  if (!incomingToken) {
+    throw new ApiError(401, "Refresh token required");
+  }
+
+  let decoded;
+  try {
+    decoded = jwt.verify(incomingToken, env.jwtRefreshSecret, {
+      algorithms: ["HS256"],
+      issuer: env.jwtIssuer,
+      audience: env.jwtAudience,
+    });
+  } catch {
+    await logAudit({
+      action: "TOKEN_REFRESH_FAILED",
+      resource: "Auth",
+      req,
+    });
+    throw new ApiError(401, "Invalid refresh token");
+  }
+
+  if (decoded.type !== "refresh") {
+    throw new ApiError(401, "Invalid token type");
+  }
+
+  const user = await User.findOne({
+    _id: decoded.sub,
+    isActive: true,
+    isDeleted: false,
+  }).select("+sessions.token tokenVersion");
+
+  if (!user) {
+    throw new ApiError(401, "Invalid refresh token");
+  }
+
+  const hashedIncoming = hashToken(incomingToken);
+  const session = user.sessions.find((s) => s.token === hashedIncoming);
+
+  if (!session) {
+    user.tokenVersion += 1;
+    user.sessions = [];
+    await user.save({ validateBeforeSave: false });
+    clearAuthCookies(res);
+
+    await logAudit({
+      userId: user._id,
+      action: "TOKEN_THEFT_DETECTED",
+      resource: "Auth",
+      req,
+    });
+    throw new ApiError(401, "Refresh token mismatch");
+  }
+
+  const rememberMe = Boolean(session.rememberMe ?? decoded.rm ?? true);
+  const tokens = signTokens(user, { rememberMe });
+  session.token = hashToken(tokens.refreshToken);
+  await user.save({ validateBeforeSave: false });
+
+  setAuthCookies(res, tokens, { rememberMe });
+
+  await logAudit({
+    userId: user._id,
+    action: "TOKEN_REFRESH",
+    resource: "Auth",
+    req,
+  });
+
+  res.status(200).json({
+    success: true,
+    token: tokens.accessToken,
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
+  });
+});
+
+export const logout = asyncHandler(async (req, res) => {
+  const userId = req.user._id;
+
+  await User.updateOne(
+    { _id: userId },
+    {
+      $inc: { tokenVersion: 1 },
+      $set: { sessions: [] },
+    },
+  );
+
+  clearAuthCookies(res);
+
+  await logAudit({
+    userId,
+    action: "LOGOUT",
+    resource: "Auth",
+    req,
+  });
+
+  res.status(200).json({
+    success: true,
+    message: "Logged out successfully",
+  });
+});
