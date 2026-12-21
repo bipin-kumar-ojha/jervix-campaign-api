@@ -66,6 +66,37 @@ const optionalGroupsValidation = [
   body("group").optional().isString().withMessage("group must be a string").trim(),
 ];
 
+const optionalLeadDetailsValidation = [
+  body(["website", "websiteUrl", "url"])
+    .optional({ nullable: true })
+    .isString()
+    .withMessage("website must be a string")
+    .trim()
+    .isLength({ max: 500 })
+    .withMessage("website must be at most 500 characters"),
+  body(["phone", "mobile", "phoneNumber", "whatsapp"])
+    .optional({ nullable: true })
+    .isString()
+    .withMessage("phone must be a string")
+    .trim()
+    .isLength({ max: 40 })
+    .withMessage("phone must be at most 40 characters"),
+  body(["location", "city", "address"])
+    .optional({ nullable: true })
+    .isString()
+    .withMessage("location must be a string")
+    .trim()
+    .isLength({ max: 500 })
+    .withMessage("location must be at most 500 characters"),
+  body(["category", "businessCategory", "industry"])
+    .optional({ nullable: true })
+    .isString()
+    .withMessage("category must be a string")
+    .trim()
+    .isLength({ max: 120 })
+    .withMessage("category must be at most 120 characters"),
+];
+
 const createLeadValidation = [
   body("name").optional().isString().withMessage("name must be a string").trim(),
   requiredTrimmedString("email", "Email")
@@ -75,6 +106,7 @@ const createLeadValidation = [
   body("businessName").optional().isString().withMessage("businessName must be a string").trim(),
   body("source").optional().isString().withMessage("source must be a string").trim(),
   ...optionalGroupsValidation,
+  ...optionalLeadDetailsValidation,
 ];
 
 const updateLeadValidation = [
@@ -82,6 +114,7 @@ const updateLeadValidation = [
   body("businessName").optional().isString().withMessage("businessName must be a string").trim(),
   body("source").optional().isString().withMessage("source must be a string").trim(),
   ...optionalGroupsValidation,
+  ...optionalLeadDetailsValidation,
 ];
 
 const createGroupValidation = [

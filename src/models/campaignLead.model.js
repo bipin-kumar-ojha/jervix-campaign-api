@@ -39,6 +39,34 @@ const campaignLeadSchema = new mongoose.Schema(
       default: [],
     },
 
+    website: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: 500,
+    },
+
+    phone: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: 40,
+    },
+
+    location: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: 500,
+    },
+
+    category: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: 120,
+    },
+
     unsubscribed: {
       type: Boolean,
       default: false,

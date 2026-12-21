@@ -59,9 +59,9 @@ All auth endpoints support both `Authorization: Bearer <token>` and HTTP-only co
 
 ### Campaigns (`/api/v1/campaigns` and `/api/campaigns`)
 - `POST /unsubscribe` — **Public (no auth)**. Accepts `{ email, token?, campaignId?, reason? }`, marks matching contact(s) as `unsubscribed: true`
-- `GET /leads` — List workspace contacts including `groups`, `group`, `unsubscribed`, `unsubscribedAt`, `unsubscribeReason` (optionally merges legacy `WebsiteLead` & `Partner` for configured admin when `INCLUDE_LEGACY_LEADS=true`)
-- `POST /leads` — Create contact (`name`, `email`, `businessName`, `source`, `groups`, `group`)
-- `PUT /leads/:id` — Update contact fields / group assignment (`groups`, `group`, optional `name`, `businessName`, `source`)
+- `GET /leads` — List workspace contacts including `groups`, `group`, `website`, `phone`, `location`, `category`, `unsubscribed`, `unsubscribedAt`, `unsubscribeReason` (optionally merges legacy `WebsiteLead` & `Partner` for configured admin when `INCLUDE_LEGACY_LEADS=true`)
+- `POST /leads` — Create contact (`name`, `email`, `businessName`, `source`, `groups`, `group`, optional `website`, `phone`, `location`, `category` + common aliases)
+- `PUT /leads/:id` — Update contact details and/or group assignment (`groups`, `group`, optional `name`, `businessName`, `source`, `website`, `phone`, `location`, `category` + common aliases)
 - `DELETE /leads/:id` — Delete contact
 - `GET /groups` — List workspace contact groups
 - `POST /groups` — Create contact group (`name`, optional `description`)

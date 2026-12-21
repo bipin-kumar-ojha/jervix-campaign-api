@@ -181,6 +181,23 @@ const serializeGroup = (group) => ({
   updatedAt: group.updatedAt || null,
 });
 
+const LEAD_FIELD_ALIASES = {
+  website: ["website", "websiteUrl", "url"],
+  phone: ["phone", "mobile", "phoneNumber", "whatsapp"],
+  location: ["location", "city", "address"],
+  category: ["category", "businessCategory", "industry"],
+};
+
+const pickLeadFieldValue = (body = {}, field) => {
+  const keys = LEAD_FIELD_ALIASES[field] || [field];
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(body, key) && body[key] !== undefined) {
+      return { provided: true, value: trimString(body[key]) };
+    }
+  }
+  return { provided: false, value: "" };
+};
+
 const serializeLead = (lead) => {
   const groups = normalizeGroupNames(lead.groups, lead.group);
   return {
@@ -192,6 +209,10 @@ const serializeLead = (lead) => {
     source: trimString(lead.source) || "Manual Entry",
     groups,
     group: groups[0] || "",
+    website: trimString(lead.website || lead.websiteUrl),
+    phone: trimString(lead.phone || lead.whatsapp),
+    location: trimString(lead.location),
+    category: trimString(lead.category),
     unsubscribed: Boolean(lead.unsubscribed),
     unsubscribedAt: lead.unsubscribedAt || null,
     unsubscribeReason: trimString(lead.unsubscribeReason),
@@ -239,18 +260,18 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
 
   const [workspaceLeads, websiteLeads, partners] = await Promise.all([
     CampaignLead.find({ ownerId })
-      .select("name email businessName source groups unsubscribed unsubscribedAt unsubscribeReason createdAt")
+      .select("name email businessName source groups website phone location category unsubscribed unsubscribedAt unsubscribeReason createdAt")
       .sort({ createdAt: -1 })
       .lean(),
     includeLegacy
       ? WebsiteLead.find({})
-          .select("name email organizationName leadType source createdAt")
+          .select("name email organizationName phone leadType source createdAt")
           .sort({ createdAt: -1 })
           .lean()
       : Promise.resolve([]),
     includeLegacy
       ? Partner.find({})
-          .select("contactName businessEmail companyName source createdAt")
+          .select("contactName businessEmail companyName websiteUrl whatsapp source createdAt")
           .sort({ createdAt: -1 })
           .lean()
       : Promise.resolve([]),
@@ -264,6 +285,10 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       businessName: trimString(lead.businessName),
       source: trimString(lead.source) || "Manual Entry",
       groups: normalizeGroupNames(lead.groups),
+      website: trimString(lead.website),
+      phone: trimString(lead.phone),
+      location: trimString(lead.location),
+      category: trimString(lead.category),
       unsubscribed: Boolean(lead.unsubscribed),
       unsubscribedAt: lead.unsubscribedAt || null,
       unsubscribeReason: trimString(lead.unsubscribeReason),
@@ -277,6 +302,10 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       businessName: trimString(lead.organizationName),
       source: trimString(lead.leadType || lead.source) || "website_lead",
       groups: [],
+      website: "",
+      phone: trimString(lead.phone),
+      location: "",
+      category: "",
       unsubscribed: false,
       unsubscribedAt: null,
       unsubscribeReason: "",
@@ -290,6 +319,10 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       businessName: trimString(partner.companyName),
       source: trimString(partner.source) || "partner",
       groups: [],
+      website: trimString(partner.websiteUrl),
+      phone: trimString(partner.whatsapp),
+      location: "",
+      category: "",
       unsubscribed: false,
       unsubscribedAt: null,
       unsubscribeReason: "",
@@ -313,6 +346,10 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       source: item.source,
       groups: item.groups || [],
       group: item.groups?.[0] || "",
+      website: item.website || "",
+      phone: item.phone || "",
+      location: item.location || "",
+      category: item.category || "",
       unsubscribed: Boolean(item.unsubscribed),
       unsubscribedAt: item.unsubscribedAt || null,
       unsubscribeReason: item.unsubscribeReason || "",
@@ -333,6 +370,10 @@ export const createCampaignLead = asyncHandler(async (req, res) => {
   const businessName = trimString(req.body.businessName);
   const source = trimString(req.body.source) || "Manual Entry";
   const groups = normalizeGroupNames(req.body.groups, req.body.group);
+  const website = pickLeadFieldValue(req.body, "website").value;
+  const phone = pickLeadFieldValue(req.body, "phone").value;
+  const location = pickLeadFieldValue(req.body, "location").value;
+  const category = pickLeadFieldValue(req.body, "category").value;
 
   if (!EMAIL_REGEX.test(email)) {
     throw new ApiError(400, "Valid email is required");
@@ -350,6 +391,10 @@ export const createCampaignLead = asyncHandler(async (req, res) => {
     businessName,
     source,
     groups,
+    website,
+    phone,
+    location,
+    category,
   });
 
   res.status(201).json({
@@ -378,6 +423,12 @@ export const updateCampaignLead = asyncHandler(async (req, res) => {
   }
   if (typeof req.body.source === "string" && trimString(req.body.source)) {
     updates.source = trimString(req.body.source);
+  }
+  for (const field of ["website", "phone", "location", "category"]) {
+    const picked = pickLeadFieldValue(req.body, field);
+    if (picked.provided) {
+      updates[field] = picked.value;
+    }
   }
 
   if (Object.keys(updates).length === 0) {

@@ -145,6 +145,10 @@ test("Schemas define required fields, enums, defaults, and indexes", () => {
   });
   assert.equal(lead.validateSync(), undefined);
   assert.deepEqual(lead.groups, []);
+  assert.equal(lead.website, "");
+  assert.equal(lead.phone, "");
+  assert.equal(lead.location, "");
+  assert.equal(lead.category, "");
   assert.equal(lead.unsubscribed, false);
   assert.equal(lead.unsubscribedAt, null);
   assert.equal(lead.unsubscribeReason, "");
@@ -262,6 +266,10 @@ test("Leads CRUD scopes to owner and optionally merges legacy WebsiteLead/Partne
             businessName: "Acme",
             source: "Manual Entry",
             groups: ["Restaurant", "VIP"],
+            website: "https://acme.com",
+            phone: "+91 9876543210",
+            location: "Bengaluru",
+            category: "Food & Beverage",
             unsubscribed: true,
             unsubscribedAt: "2026-12-19T08:00:00.000Z",
             unsubscribeReason: "I receive too many emails",
@@ -335,6 +343,10 @@ test("Leads CRUD scopes to owner and optionally merges legacy WebsiteLead/Partne
     assert.equal(listRes.json.data[0].email, "manual@acme.com");
     assert.deepEqual(listRes.json.data[0].groups, ["Restaurant", "VIP"]);
     assert.equal(listRes.json.data[0].group, "Restaurant");
+    assert.equal(listRes.json.data[0].website, "https://acme.com");
+    assert.equal(listRes.json.data[0].phone, "+91 9876543210");
+    assert.equal(listRes.json.data[0].location, "Bengaluru");
+    assert.equal(listRes.json.data[0].category, "Food & Beverage");
     assert.equal(listRes.json.data[0].unsubscribed, true);
     assert.equal(listRes.json.data[0].unsubscribedAt, "2026-12-19T08:00:00.000Z");
     assert.equal(listRes.json.data[0].unsubscribeReason, "I receive too many emails");
@@ -351,6 +363,10 @@ test("Leads CRUD scopes to owner and optionally merges legacy WebsiteLead/Partne
         email: "NEHA@DELTA.IO",
         businessName: "Delta Corp",
         groups: [" Healthcare ", "healthcare", "VIP"],
+        websiteUrl: "https://delta.io",
+        mobile: "+91 9988776655",
+        city: "Mumbai",
+        industry: "Healthcare",
       },
     });
     assert.equal(createRes.status, 201);
@@ -358,16 +374,31 @@ test("Leads CRUD scopes to owner and optionally merges legacy WebsiteLead/Partne
     assert.equal(createRes.json?.data?.source, "Manual Entry");
     assert.deepEqual(createRes.json?.data?.groups, ["Healthcare", "VIP"]);
     assert.equal(createRes.json?.data?.group, "Healthcare");
+    assert.equal(createRes.json?.data?.website, "https://delta.io");
+    assert.equal(createRes.json?.data?.phone, "+91 9988776655");
+    assert.equal(createRes.json?.data?.location, "Mumbai");
+    assert.equal(createRes.json?.data?.category, "Healthcare");
 
     const updateRes = await invokeApp({
       method: "PUT",
       url: "/api/v1/campaigns/leads/665200000000000000000030",
       headers,
-      body: { groups: ["Institute", "College"], group: "institute" },
+      body: {
+        groups: ["Institute", "College"],
+        group: "institute",
+        website: "",
+        phone: "+91 9000000000",
+        location: "Pune",
+        businessCategory: "EdTech",
+      },
     });
     assert.equal(updateRes.status, 200);
     assert.deepEqual(updateRes.json?.data?.groups, ["Institute", "College"]);
     assert.equal(updateRes.json?.data?.group, "Institute");
+    assert.equal(updateRes.json?.data?.website, "");
+    assert.equal(updateRes.json?.data?.phone, "+91 9000000000");
+    assert.equal(updateRes.json?.data?.location, "Pune");
+    assert.equal(updateRes.json?.data?.category, "EdTech");
 
     const updateEmptyRes = await invokeApp({
       method: "PUT",
