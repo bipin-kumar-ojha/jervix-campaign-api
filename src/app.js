@@ -5,6 +5,7 @@ import compression from "compression";
 import { env } from "./config/env.js";
 import authRoutes from "./routes/auth.routes.js";
 import campaignRoutes from "./routes/campaign.routes.js";
+import followUpRoutes from "./routes/followUp.routes.js";
 import { errorMiddleware } from "./middlewares/error.middleware.js";
 import { globalRateLimiter } from "./middlewares/globalRateLimit.middleware.js";
 import { requestIdMiddleware } from "./middlewares/requestId.middleware.js";
@@ -63,7 +64,12 @@ const defaultJsonParser = express.json({ limit: "10kb" });
 const campaignJsonParser = express.json({ limit: "2mb" });
 
 app.use((req, res, next) => {
-  if (req.path.startsWith("/api/v1/campaigns") || req.path.startsWith("/api/campaigns")) {
+  if (
+    req.path.startsWith("/api/v1/campaigns")
+    || req.path.startsWith("/api/campaigns")
+    || req.path.startsWith("/api/v1/follow-ups")
+    || req.path.startsWith("/api/follow-ups")
+  ) {
     return campaignJsonParser(req, res, next);
   }
   return defaultJsonParser(req, res, next);
@@ -74,6 +80,9 @@ app.use("/api/auth", authRoutes);
 
 app.use("/api/v1/campaigns", campaignRoutes);
 app.use("/api/campaigns", campaignRoutes);
+
+app.use("/api/v1/follow-ups", followUpRoutes);
+app.use("/api/follow-ups", followUpRoutes);
 
 app.use("/api/v1", (req, res) => {
   res.status(404).json({ success: false, message: "API route not found." });

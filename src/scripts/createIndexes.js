@@ -3,11 +3,12 @@ import { connectDatabase } from "../config/database.js";
 import { User } from "../models/user.model.js";
 import { CampaignLead } from "../models/campaignLead.model.js";
 import { ContactGroup } from "../models/contactGroup.model.js";
+import { ClientFollowUp } from "../models/clientFollowUp.model.js";
 import { EmailTemplate } from "../models/emailTemplate.model.js";
 import { EmailCampaign } from "../models/emailCampaign.model.js";
 import { AuditLog } from "../models/auditLog.model.js";
 
-const models = [User, CampaignLead, ContactGroup, EmailTemplate, EmailCampaign, AuditLog];
+const models = [User, CampaignLead, ContactGroup, ClientFollowUp, EmailTemplate, EmailCampaign, AuditLog];
 
 const run = async () => {
   await connectDatabase();

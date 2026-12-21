@@ -76,6 +76,15 @@ All auth endpoints support both `Authorization: Bearer <token>` and HTTP-only co
 - `GET /history` — List campaign history newest-first
 - `GET /history/:id` — Get single campaign record with recipient delivery logs
 
+### Client Follow-Ups & Outreach (`/api/v1/follow-ups` and `/api/follow-ups`, auth required)
+- `GET /` — List follow-up records owned by the authenticated user (sorted by `visitDate` desc, `createdAt` desc)
+- `POST /` — Create follow-up record (`businessName`, `contactPerson`, `remarks` required; `email` optional; seeds initial `logs` entry)
+- `PUT /:id` — Partial update (including `followUpCompleted`, `movedToContacts`, `movedAt`, `movedLeadId`, `logs`)
+- `POST /:id/logs` — Prepend a new interaction log entry and sync parent `channel`, `outcome`, `followUpNote`, `followUpDate`, and `followUpCompleted`
+- `DELETE /:id` — Delete follow-up record owned by the authenticated user
+
+Stored in its own `client_follow_ups` collection (separate from `campaignleads`).
+
 ## Collection Isolation
 
 To stay safe even if temporarily connected to the same MongoDB database as `jervixOne_api`:
