@@ -17,8 +17,9 @@ process.env.MAIL_FROM ||= "Jervix <info@jervix.com>";
 
 const { default: app } = await import("../src/app.js");
 const { env } = await import("../src/config/env.js");
-const { User } = await import("../src/models/user.model.js");
+const { User, APPROVAL_STATUSES } = await import("../src/models/user.model.js");
 const { AuditLog } = await import("../src/models/auditLog.model.js");
+const { APPROVAL_MESSAGES } = await import("../src/utils/approval.util.js");
 
 AuditLog.create = async () => ({});
 
@@ -96,15 +97,28 @@ const signRefreshToken = (userId, rememberMe = true) =>
     },
   );
 
-test("POST /api/v1/auth/register creates account, sets cookies, and returns token + user", async () => {
+test("User schema defines approvalStatus enum defaulting to pending plus approvedAt/approvedBy", () => {
+  assert.deepEqual(APPROVAL_STATUSES, ["pending", "approved", "rejected"]);
+  const user = new User({
+    name: "Rohan",
+    email: "rohan@example.com",
+    password: "securepassword123",
+    companyName: "FinScale Labs",
+  });
+  assert.equal(user.approvalStatus, "pending");
+  assert.equal(user.approvedAt, null);
+  assert.equal(user.approvedBy, null);
+});
+
+test("POST /api/v1/auth/register saves pending user, returns NO tokens/cookies, and notifies admin", async () => {
   const originals = {
     findOne: User.findOne,
     create: User.create,
-    updateOne: User.updateOne,
+    fetch: globalThis.fetch,
   };
 
   let createdData = null;
-  let updatedSession = null;
+  const emailRequests = [];
 
   User.findOne = () => ({
     async lean() {
@@ -120,9 +134,12 @@ test("POST /api/v1/auth/register creates account, sets cookies, and returns toke
       createdAt: new Date("2026-12-20T10:00:00.000Z"),
     };
   };
-  User.updateOne = async (filter, update) => {
-    updatedSession = { filter, update };
-    return { acknowledged: true };
+  globalThis.fetch = async (url, options) => {
+    emailRequests.push({ url, body: JSON.parse(options.body) });
+    return new Response(JSON.stringify({ messageId: "<admin-notify>" }), {
+      status: 201,
+      headers: { "content-type": "application/json" },
+    });
   };
 
   try {
@@ -137,24 +154,29 @@ test("POST /api/v1/auth/register creates account, sets cookies, and returns toke
       },
     });
 
+    await new Promise((r) => setImmediate(r));
+
     assert.equal(res.status, 201);
     assert.equal(res.json?.success, true);
-    assert.ok(res.json?.token);
-    assert.equal(res.json?.token, res.json?.accessToken);
-    assert.ok(res.json?.refreshToken);
-    assert.equal(res.json?.user?.email, "rohan@finscalelabs.in");
-    assert.equal(res.json?.user?.companyName, "FinScale Labs");
-    assert.equal(res.json?.user?.role, "owner");
-    assert.equal(res.json?.user?.defaultSenderName, "FinScale Labs");
-    assert.equal(res.json?.user?.defaultSenderEmail, "rohan@finscalelabs.in");
+    assert.equal(res.json?.message, APPROVAL_MESSAGES.PENDING_REGISTER);
+    assert.equal(res.json?.token, undefined);
+    assert.equal(res.json?.accessToken, undefined);
+    assert.equal(res.json?.refreshToken, undefined);
+    assert.equal(res.headers["set-cookie"], undefined);
+    assert.deepEqual(res.json?.user, {
+      name: "Rohan Verma",
+      email: "rohan@finscalelabs.in",
+      companyName: "FinScale Labs",
+      approvalStatus: "pending",
+    });
     assert.equal(createdData.email, "rohan@finscalelabs.in");
-    assert.ok(updatedSession?.update?.$push?.sessions?.token);
-    assert.ok(Array.isArray(res.headers["set-cookie"]));
-    assert.ok(res.headers["set-cookie"].some((c) => c.startsWith("accessToken=")));
+    assert.equal(createdData.approvalStatus, "pending");
+    assert.equal(emailRequests.length, 1);
+    assert.equal(emailRequests[0].body.to[0].email, env.adminNotificationEmail);
   } finally {
     User.findOne = originals.findOne;
     User.create = originals.create;
-    User.updateOne = originals.updateOne;
+    globalThis.fetch = originals.fetch;
   }
 });
 
@@ -196,7 +218,7 @@ test("POST /api/v1/auth/register rejects duplicate email (409) and weak password
   }
 });
 
-test("POST /api/v1/auth/login validates password, locks after repeated failures, and issues session", async () => {
+test("POST /api/v1/auth/login blocks pending and rejected users with 403 and allows approved/legacy users", async () => {
   const originals = {
     findOne: User.findOne,
     updateOne: User.updateOne,
@@ -205,12 +227,14 @@ test("POST /api/v1/auth/login validates password, locks after repeated failures,
   let incremented = false;
   let updatedArgs = null;
 
-  const baseUser = {
+  const makeUser = (overrides = {}) => ({
     _id: "665200000000000000001001",
     name: "Rohan Verma",
     email: "rohan@finscalelabs.in",
     companyName: "FinScale Labs",
     role: "owner",
+    approvalStatus: "approved",
+    approvedAt: new Date("2026-12-20T11:00:00.000Z"),
     defaultSenderName: "FinScale Team",
     defaultSenderEmail: "hello@finscalelabs.in",
     tokenVersion: 2,
@@ -220,19 +244,17 @@ test("POST /api/v1/auth/login validates password, locks after repeated failures,
     incrementLoginAttempts: async () => {
       incremented = true;
     },
-  };
-
-  User.findOne = () => ({
-    async select() {
-      return baseUser;
-    },
+    ...overrides,
   });
+
   User.updateOne = async (filter, update) => {
     updatedArgs = { filter, update };
     return { acknowledged: true };
   };
 
   try {
+    // Wrong password on pending user still returns 401 before revealing approvalStatus
+    User.findOne = () => ({ async select() { return makeUser({ approvalStatus: "pending" }); } });
     const wrongRes = await invokeApp({
       method: "POST",
       url: "/api/v1/auth/login",
@@ -241,6 +263,32 @@ test("POST /api/v1/auth/login validates password, locks after repeated failures,
     assert.equal(wrongRes.status, 401);
     assert.equal(incremented, true);
 
+    // Pending user with correct password -> 403, no token/cookies
+    const pendingRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      body: { email: "rohan@finscalelabs.in", password: "correct-password" },
+    });
+    assert.equal(pendingRes.status, 403);
+    assert.equal(pendingRes.json?.success, false);
+    assert.equal(pendingRes.json?.message, APPROVAL_MESSAGES.PENDING_LOGIN);
+    assert.equal(pendingRes.json?.token, undefined);
+    assert.equal(pendingRes.headers["set-cookie"], undefined);
+
+    // Rejected user with correct password -> 403, no token/cookies
+    User.findOne = () => ({ async select() { return makeUser({ approvalStatus: "rejected" }); } });
+    const rejectedRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      body: { email: "rohan@finscalelabs.in", password: "correct-password" },
+    });
+    assert.equal(rejectedRes.status, 403);
+    assert.equal(rejectedRes.json?.success, false);
+    assert.equal(rejectedRes.json?.message, APPROVAL_MESSAGES.REJECTED);
+    assert.equal(rejectedRes.json?.token, undefined);
+
+    // Approved user -> 200 with session
+    User.findOne = () => ({ async select() { return makeUser({ approvalStatus: "approved" }); } });
     const okRes = await invokeApp({
       method: "POST",
       url: "/api/v1/auth/login",
@@ -249,19 +297,25 @@ test("POST /api/v1/auth/login validates password, locks after repeated failures,
     assert.equal(okRes.status, 200);
     assert.ok(okRes.json?.token);
     assert.ok(okRes.json?.refreshToken);
+    assert.equal(okRes.json?.user?.approvalStatus, "approved");
     assert.equal(updatedArgs?.update?.$push?.sessions?.rememberMe, false);
     assert.equal(
       okRes.headers["set-cookie"].some((c) => c.includes("Max-Age=")),
       false,
     );
 
-    const lockedUser = { ...baseUser, isLocked: () => true };
-    User.findOne = () => ({
-      async select() {
-        return lockedUser;
-      },
+    // Legacy user missing approvalStatus -> treated as approved (not locked out)
+    User.findOne = () => ({ async select() { return makeUser({ approvalStatus: undefined }); } });
+    const legacyRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      body: { email: "rohan@finscalelabs.in", password: "correct-password" },
     });
+    assert.equal(legacyRes.status, 200);
+    assert.equal(legacyRes.json?.user?.approvalStatus, "approved");
 
+    // Locked user -> 423
+    User.findOne = () => ({ async select() { return makeUser({ isLocked: () => true }); } });
     const lockRes = await invokeApp({
       method: "POST",
       url: "/api/v1/auth/login",
@@ -274,19 +328,20 @@ test("POST /api/v1/auth/login validates password, locks after repeated failures,
   }
 });
 
-test("GET /api/v1/auth/me, PUT /api/v1/auth/profile, and POST /api/v1/auth/logout work with Bearer and cookies", async () => {
+test("GET /api/v1/auth/me, PUT /api/v1/auth/profile, and POST /api/v1/auth/logout enforce approval status", async () => {
   const originals = {
     findOne: User.findOne,
     findOneAndUpdate: User.findOneAndUpdate,
     updateOne: User.updateOne,
   };
 
-  const userRecord = {
+  let currentUser = {
     _id: "665200000000000000001001",
     name: "Rohan Verma",
     email: "rohan@finscalelabs.in",
     companyName: "FinScale Labs",
     role: "owner",
+    approvalStatus: "approved",
     defaultSenderName: "FinScale Labs",
     defaultSenderEmail: "rohan@finscalelabs.in",
     tokenVersion: 0,
@@ -294,20 +349,12 @@ test("GET /api/v1/auth/me, PUT /api/v1/auth/profile, and POST /api/v1/auth/logou
   };
 
   User.findOne = () => ({
-    select() {
-      return this;
-    },
-    async lean() {
-      return userRecord;
-    },
+    select() { return this; },
+    async lean() { return currentUser; },
   });
   User.findOneAndUpdate = (filter, update) => ({
-    select() {
-      return this;
-    },
-    async lean() {
-      return { ...userRecord, ...update.$set };
-    },
+    select() { return this; },
+    async lean() { return { ...currentUser, ...update.$set }; },
   });
 
   let revoked = false;
@@ -317,7 +364,7 @@ test("GET /api/v1/auth/me, PUT /api/v1/auth/profile, and POST /api/v1/auth/logou
   };
 
   try {
-    const token = signAccessToken(userRecord._id, 0);
+    const token = signAccessToken(currentUser._id, 0);
 
     const meCookieRes = await invokeApp({
       method: "GET",
@@ -326,7 +373,28 @@ test("GET /api/v1/auth/me, PUT /api/v1/auth/profile, and POST /api/v1/auth/logou
     });
     assert.equal(meCookieRes.status, 200);
     assert.equal(meCookieRes.json?.user?.email, "rohan@finscalelabs.in");
+    assert.equal(meCookieRes.json?.user?.approvalStatus, "approved");
 
+    // Pending/rejected blocked by auth middleware even with a valid JWT
+    currentUser = { ...currentUser, approvalStatus: "pending" };
+    const pendingMeRes = await invokeApp({
+      method: "GET",
+      url: "/api/v1/auth/me",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(pendingMeRes.status, 403);
+    assert.equal(pendingMeRes.json?.message, APPROVAL_MESSAGES.PENDING_LOGIN);
+
+    currentUser = { ...currentUser, approvalStatus: "rejected" };
+    const rejectedMeRes = await invokeApp({
+      method: "GET",
+      url: "/api/v1/auth/me",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(rejectedMeRes.status, 403);
+    assert.equal(rejectedMeRes.json?.message, APPROVAL_MESSAGES.REJECTED);
+
+    currentUser = { ...currentUser, approvalStatus: "approved" };
     const updateRes = await invokeApp({
       method: "PUT",
       url: "/api/v1/auth/profile",
@@ -340,7 +408,6 @@ test("GET /api/v1/auth/me, PUT /api/v1/auth/profile, and POST /api/v1/auth/logou
     });
     assert.equal(updateRes.status, 200);
     assert.equal(updateRes.json?.user?.companyName, "FinScale Technologies");
-    assert.equal(updateRes.json?.user?.defaultSenderEmail, "hello@finscalelabs.in");
 
     const logoutRes = await invokeApp({
       method: "POST",
@@ -356,15 +423,16 @@ test("GET /api/v1/auth/me, PUT /api/v1/auth/profile, and POST /api/v1/auth/logou
   }
 });
 
-test("POST /api/v1/auth/refresh rotates valid token and revokes sessions on mismatch", async () => {
+test("POST /api/v1/auth/refresh rotates valid token, blocks non-approved users, and revokes on mismatch", async () => {
   const originalFindOne = User.findOne;
   const userId = "665200000000000000001001";
   const validRefresh = signRefreshToken(userId, true);
 
   let savedCount = 0;
-  const makeMockUser = (storedHash) => ({
+  const makeMockUser = (storedHash, approvalStatus = "approved") => ({
     _id: userId,
     tokenVersion: 1,
+    approvalStatus,
     sessions: [{ token: storedHash, rememberMe: true }],
     async save() {
       savedCount += 1;
@@ -372,12 +440,16 @@ test("POST /api/v1/auth/refresh rotates valid token and revokes sessions on mism
   });
 
   try {
-    const okUser = makeMockUser(hashToken(validRefresh));
-    User.findOne = () => ({
-      async select() {
-        return okUser;
-      },
+    User.findOne = () => ({ async select() { return makeMockUser(hashToken(validRefresh), "rejected"); } });
+    const rejectedRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/auth/refresh",
+      body: { refreshToken: validRefresh },
     });
+    assert.equal(rejectedRes.status, 403);
+
+    const okUser = makeMockUser(hashToken(validRefresh), "approved");
+    User.findOne = () => ({ async select() { return okUser; } });
 
     const okRes = await invokeApp({
       method: "POST",
@@ -389,12 +461,8 @@ test("POST /api/v1/auth/refresh rotates valid token and revokes sessions on mism
     assert.ok(okRes.json?.refreshToken);
     assert.equal(okUser.sessions[0].token, hashToken(okRes.json.refreshToken));
 
-    const stolenUser = makeMockUser(hashToken("different-token"));
-    User.findOne = () => ({
-      async select() {
-        return stolenUser;
-      },
-    });
+    const stolenUser = makeMockUser(hashToken("different-token"), "approved");
+    User.findOne = () => ({ async select() { return stolenUser; } });
 
     const mismatchRes = await invokeApp({
       method: "POST",

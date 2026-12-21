@@ -3,6 +3,8 @@ import bcrypt from "bcrypt";
 
 const SALT_ROUNDS = 12;
 
+export const APPROVAL_STATUSES = ["pending", "approved", "rejected"];
+
 const sessionSchema = new mongoose.Schema(
   {
     token: {
@@ -66,6 +68,24 @@ const userSchema = new mongoose.Schema(
       type: String,
       enum: ["owner", "admin"],
       default: "owner",
+    },
+
+    approvalStatus: {
+      type: String,
+      enum: APPROVAL_STATUSES,
+      default: "pending",
+      index: true,
+    },
+
+    approvedAt: {
+      type: Date,
+      default: null,
+    },
+
+    approvedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
     },
 
     defaultSenderName: {
@@ -160,6 +180,7 @@ userSchema.set("toJSON", {
 });
 
 userSchema.index({ isActive: 1, isDeleted: 1, createdAt: -1 });
+userSchema.index({ approvalStatus: 1, createdAt: -1 });
 
 export const User = mongoose.model("User", userSchema);
 export default User;

@@ -2,6 +2,10 @@ import jwt from "jsonwebtoken";
 import { User } from "../models/user.model.js";
 import { env } from "../config/env.js";
 import { ApiError } from "../utils/ApiError.js";
+import {
+  APPROVAL_MESSAGES,
+  getEffectiveApprovalStatus,
+} from "../utils/approval.util.js";
 
 export const parseCookies = (cookieHeader = "") => {
   const cookies = {};
@@ -59,7 +63,7 @@ export const authMiddleware = async (req, res, next) => {
       isDeleted: false,
       isActive: true,
     })
-      .select("name email companyName role defaultSenderName defaultSenderEmail tokenVersion createdAt")
+      .select("name email companyName role approvalStatus approvedAt defaultSenderName defaultSenderEmail tokenVersion createdAt")
       .lean();
 
     if (!user) {
@@ -70,6 +74,14 @@ export const authMiddleware = async (req, res, next) => {
       throw new ApiError(401, "Token expired");
     }
 
+    const approvalStatus = getEffectiveApprovalStatus(user);
+    if (approvalStatus === "pending") {
+      throw new ApiError(403, APPROVAL_MESSAGES.PENDING_LOGIN);
+    }
+    if (approvalStatus === "rejected") {
+      throw new ApiError(403, APPROVAL_MESSAGES.REJECTED);
+    }
+
     req.user = {
       _id: user._id,
       id: String(user._id),
@@ -77,6 +89,8 @@ export const authMiddleware = async (req, res, next) => {
       email: user.email,
       companyName: user.companyName,
       role: user.role,
+      approvalStatus,
+      approvedAt: user.approvedAt || null,
       defaultSenderName: user.defaultSenderName || user.companyName,
       defaultSenderEmail: user.defaultSenderEmail || user.email,
       tokenVersion: user.tokenVersion,
@@ -93,4 +107,11 @@ export const authMiddleware = async (req, res, next) => {
     }
     next(error);
   }
+};
+
+export const requireAdmin = (req, res, next) => {
+  if (req.user?.role !== "admin") {
+    return next(new ApiError(403, "Forbidden: admin access required"));
+  }
+  return next();
 };

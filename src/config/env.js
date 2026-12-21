@@ -71,6 +71,13 @@ export const env = {
   legacyLeadsAdminEmail: (process.env.LEGACY_LEADS_ADMIN_EMAIL || "admin@jervix.com")
     .trim()
     .toLowerCase(),
+  adminNotificationEmail: (
+    process.env.ADMIN_NOTIFICATION_EMAIL
+    || process.env.LEGACY_LEADS_ADMIN_EMAIL
+    || "admin@jervix.com"
+  )
+    .trim()
+    .toLowerCase(),
 
   frontendOrigin: (
     process.env.FRONTEND_ORIGIN

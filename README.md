@@ -48,12 +48,16 @@ See [.env.example](./.env.example).
 - `GET /health` — Health check JSON
 
 ### Auth (`/api/v1/auth` and `/api/auth`)
-- `POST /register` — Create account & workspace (`name`, `companyName` / `organizationName`, `email`, `password`)
-- `POST /login` — Authenticate (`email`, `password`, optional `rememberMe`)
-- `POST /refresh` — Rotate access/refresh tokens (body `refreshToken` or cookie)
-- `GET /me` — Current authenticated user profile
+- `POST /register` — Create account with `approvalStatus: "pending"` (no token/cookie returned; notifies `ADMIN_NOTIFICATION_EMAIL`)
+- `POST /login` — Authenticate (`email`, `password`, optional `rememberMe`); returns `403` when `pending` or `rejected`
+- `POST /refresh` — Rotate access/refresh tokens (body `refreshToken` or cookie; blocked if `pending`/`rejected`)
+- `GET /me` — Current authenticated user profile (blocked if `pending`/`rejected`)
 - `PUT /profile` — Update `name`, `companyName`, `defaultSenderName`, `defaultSenderEmail`
 - `POST /logout` — Revoke tokens & clear auth cookies
+
+### Admin User Approvals (`/api/v1/admin` and `/api/admin`, admin role required)
+- `GET /users?status=pending|approved|rejected|all` — List user registrations filtered by approval status
+- `PATCH /users/:id/approval` — Approve or reject a user (`{ status: "approved" | "rejected" }`); sets `approvedAt` / `approvedBy`, revokes sessions on rejection, and emails confirmation on approval
 
 All auth endpoints support both `Authorization: Bearer <token>` and HTTP-only cookies.
 
@@ -97,4 +101,5 @@ To stay safe even if temporarily connected to the same MongoDB database as `jerv
 - `npm run dev` — Start development server with `nodemon`
 - `npm start` — Start production server
 - `npm run db:create-indexes` — Create MongoDB indexes (since `autoIndex: false`)
+- `npm run db:approve-existing-users` — Backfill `approvalStatus: "approved"` on legacy users created before manual approval was added
 - `npm test` — Run test suite (`node --test`)

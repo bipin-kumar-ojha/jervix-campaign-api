@@ -6,6 +6,7 @@ import { env } from "./config/env.js";
 import authRoutes from "./routes/auth.routes.js";
 import campaignRoutes from "./routes/campaign.routes.js";
 import followUpRoutes from "./routes/followUp.routes.js";
+import adminRoutes from "./routes/admin.routes.js";
 import { errorMiddleware } from "./middlewares/error.middleware.js";
 import { globalRateLimiter } from "./middlewares/globalRateLimit.middleware.js";
 import { requestIdMiddleware } from "./middlewares/requestId.middleware.js";
@@ -83,6 +84,9 @@ app.use("/api/campaigns", campaignRoutes);
 
 app.use("/api/v1/follow-ups", followUpRoutes);
 app.use("/api/follow-ups", followUpRoutes);
+
+app.use("/api/v1/admin", adminRoutes);
+app.use("/api/admin", adminRoutes);
 
 app.use("/api/v1", (req, res) => {
   res.status(404).json({ success: false, message: "API route not found." });

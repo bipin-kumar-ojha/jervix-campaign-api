@@ -5,7 +5,13 @@ import { env } from "../config/env.js";
 import { ApiError } from "../utils/ApiError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { logAudit } from "../services/audit.service.js";
+import { sendEmail } from "../services/mail.service.js";
 import { parseCookies } from "../middlewares/auth.middleware.js";
+import {
+  APPROVAL_MESSAGES,
+  getEffectiveApprovalStatus,
+} from "../utils/approval.util.js";
+import { newRegistrationAdminTemplate } from "../utils/approvalEmail.template.js";
 
 const hashToken = (token) =>
   crypto.createHash("sha256").update(token).digest("hex");
@@ -17,6 +23,8 @@ const formatPublicUser = (user) => ({
   email: user.email,
   companyName: user.companyName,
   role: user.role || "owner",
+  approvalStatus: getEffectiveApprovalStatus(user),
+  approvedAt: user.approvedAt || null,
   defaultSenderName: user.defaultSenderName || user.companyName || user.name,
   defaultSenderEmail: user.defaultSenderEmail || user.email,
   createdAt: user.createdAt,
@@ -107,45 +115,51 @@ export const register = asyncHandler(async (req, res) => {
     email: normalizedEmail,
     password,
     role: "owner",
+    approvalStatus: "pending",
+    approvedAt: null,
+    approvedBy: null,
     defaultSenderName: companyName,
     defaultSenderEmail: normalizedEmail,
     isActive: true,
   });
 
-  const tokens = signTokens(user, { rememberMe: true });
-  await User.updateOne(
-    { _id: user._id },
-    {
-      $set: { lastLoginAt: new Date() },
-      $push: {
-        sessions: {
-          token: hashToken(tokens.refreshToken),
-          ip: req.ip,
-          userAgent: req.headers["user-agent"] || "",
-          rememberMe: true,
-        },
-      },
-    },
-  );
-
-  setAuthCookies(res, tokens, { rememberMe: true });
+  if (env.adminNotificationEmail) {
+    sendEmail({
+      to: env.adminNotificationEmail,
+      subject: `New Registration Pending Approval — ${companyName}`,
+      html: newRegistrationAdminTemplate({
+        name: user.name,
+        email: user.email,
+        companyName: user.companyName,
+        createdAt: user.createdAt ? new Date(user.createdAt).toUTCString() : new Date().toUTCString(),
+      }),
+    }).catch((err) => {
+      console.error("Admin registration notification email failed:", err.message);
+    });
+  }
 
   await logAudit({
     userId: user._id,
     action: "USER_REGISTERED",
     resource: "Auth",
     resourceId: user._id,
-    metadata: { email: user.email, companyName: user.companyName },
+    metadata: {
+      email: user.email,
+      companyName: user.companyName,
+      approvalStatus: "pending",
+    },
     req,
   });
 
   res.status(201).json({
     success: true,
-    message: "Account created successfully.",
-    token: tokens.accessToken,
-    accessToken: tokens.accessToken,
-    refreshToken: tokens.refreshToken,
-    user: formatPublicUser(user),
+    message: APPROVAL_MESSAGES.PENDING_REGISTER,
+    user: {
+      name: user.name,
+      email: user.email,
+      companyName: user.companyName,
+      approvalStatus: "pending",
+    },
   });
 });
 
@@ -159,8 +173,8 @@ export const login = asyncHandler(async (req, res) => {
     isActive: true,
     isDeleted: false,
   }).select(
-    "+password name email companyName role defaultSenderName defaultSenderEmail " +
-    "tokenVersion loginAttempts lockUntil createdAt",
+    "+password name email companyName role approvalStatus approvedAt approvedBy " +
+    "defaultSenderName defaultSenderEmail tokenVersion loginAttempts lockUntil createdAt",
   );
 
   if (!user) {
@@ -197,6 +211,28 @@ export const login = asyncHandler(async (req, res) => {
       req,
     });
     throw new ApiError(401, "Invalid email or password");
+  }
+
+  const approvalStatus = getEffectiveApprovalStatus(user);
+  if (approvalStatus === "pending") {
+    await logAudit({
+      userId: user._id,
+      action: "LOGIN_BLOCKED_PENDING_APPROVAL",
+      resource: "Auth",
+      metadata: { email: normalizedEmail },
+      req,
+    });
+    throw new ApiError(403, APPROVAL_MESSAGES.PENDING_LOGIN);
+  }
+  if (approvalStatus === "rejected") {
+    await logAudit({
+      userId: user._id,
+      action: "LOGIN_BLOCKED_REJECTED",
+      resource: "Auth",
+      metadata: { email: normalizedEmail },
+      req,
+    });
+    throw new ApiError(403, APPROVAL_MESSAGES.REJECTED);
   }
 
   const tokens = signTokens(user, { rememberMe });
@@ -243,11 +279,19 @@ export const me = asyncHandler(async (req, res) => {
     isActive: true,
     isDeleted: false,
   })
-    .select("name email companyName role defaultSenderName defaultSenderEmail createdAt")
+    .select("name email companyName role approvalStatus approvedAt defaultSenderName defaultSenderEmail createdAt")
     .lean();
 
   if (!user) {
     throw new ApiError(404, "User not found");
+  }
+
+  const approvalStatus = getEffectiveApprovalStatus(user);
+  if (approvalStatus === "pending") {
+    throw new ApiError(403, APPROVAL_MESSAGES.PENDING_LOGIN);
+  }
+  if (approvalStatus === "rejected") {
+    throw new ApiError(403, APPROVAL_MESSAGES.REJECTED);
   }
 
   res.status(200).json({
@@ -336,10 +380,20 @@ export const refresh = asyncHandler(async (req, res) => {
     _id: decoded.sub,
     isActive: true,
     isDeleted: false,
-  }).select("+sessions.token tokenVersion");
+  }).select("+sessions.token tokenVersion approvalStatus");
 
   if (!user) {
     throw new ApiError(401, "Invalid refresh token");
+  }
+
+  const approvalStatus = getEffectiveApprovalStatus(user);
+  if (approvalStatus === "pending") {
+    clearAuthCookies(res);
+    throw new ApiError(403, APPROVAL_MESSAGES.PENDING_LOGIN);
+  }
+  if (approvalStatus === "rejected") {
+    clearAuthCookies(res);
+    throw new ApiError(403, APPROVAL_MESSAGES.REJECTED);
   }
 
   const hashedIncoming = hashToken(incomingToken);
