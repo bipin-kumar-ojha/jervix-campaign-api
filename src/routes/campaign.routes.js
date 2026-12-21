@@ -4,17 +4,21 @@ import { authMiddleware } from "../middlewares/auth.middleware.js";
 import { validateRequest } from "../middlewares/validateRequest.js";
 import {
   createCampaignLead,
+  createContactGroup,
   createEmailTemplate,
   deleteCampaignLead,
+  deleteContactGroup,
   deleteEmailTemplate,
   getCampaignHistory,
   getCampaignHistoryById,
   getCampaignLeads,
+  getContactGroups,
   getEmailTemplateById,
   getEmailTemplates,
   launchEmailCampaign,
   sendTestCampaignEmail,
   unsubscribeCampaignLead,
+  updateCampaignLead,
   updateEmailTemplate,
 } from "../controllers/campaign.controller.js";
 
@@ -49,6 +53,19 @@ const idParamValidation = [
   param("id").isMongoId().withMessage("Invalid ID"),
 ];
 
+const optionalGroupsValidation = [
+  body("groups")
+    .optional()
+    .custom((value) => {
+      if (typeof value === "string") return true;
+      if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
+        return true;
+      }
+      throw new Error("groups must be an array of strings or a comma-separated string");
+    }),
+  body("group").optional().isString().withMessage("group must be a string").trim(),
+];
+
 const createLeadValidation = [
   body("name").optional().isString().withMessage("name must be a string").trim(),
   requiredTrimmedString("email", "Email")
@@ -57,6 +74,28 @@ const createLeadValidation = [
     .withMessage("Valid email is required"),
   body("businessName").optional().isString().withMessage("businessName must be a string").trim(),
   body("source").optional().isString().withMessage("source must be a string").trim(),
+  ...optionalGroupsValidation,
+];
+
+const updateLeadValidation = [
+  body("name").optional().isString().withMessage("name must be a string").trim(),
+  body("businessName").optional().isString().withMessage("businessName must be a string").trim(),
+  body("source").optional().isString().withMessage("source must be a string").trim(),
+  ...optionalGroupsValidation,
+];
+
+const createGroupValidation = [
+  requiredTrimmedString("name", "Group name")
+    .bail()
+    .isLength({ max: 100 })
+    .withMessage("Group name must be at most 100 characters"),
+  body("description")
+    .optional()
+    .isString()
+    .withMessage("description must be a string")
+    .trim()
+    .isLength({ max: 300 })
+    .withMessage("description must be at most 300 characters"),
 ];
 
 const templateBodyValidation = [
@@ -111,7 +150,12 @@ router.use(authMiddleware);
 
 router.get("/leads", getCampaignLeads);
 router.post("/leads", createLeadValidation, validateRequest, createCampaignLead);
+router.put("/leads/:id", idParamValidation, updateLeadValidation, validateRequest, updateCampaignLead);
 router.delete("/leads/:id", idParamValidation, validateRequest, deleteCampaignLead);
+
+router.get("/groups", getContactGroups);
+router.post("/groups", createGroupValidation, validateRequest, createContactGroup);
+router.delete("/groups/:id", idParamValidation, validateRequest, deleteContactGroup);
 
 router.get("/templates", getEmailTemplates);
 router.get("/templates/:id", idParamValidation, validateRequest, getEmailTemplateById);

@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import CampaignLead from "../models/campaignLead.model.js";
+import ContactGroup from "../models/contactGroup.model.js";
 import EmailTemplate from "../models/emailTemplate.model.js";
 import EmailCampaign from "../models/emailCampaign.model.js";
 import WebsiteLead from "../models/websiteLead.model.js";
@@ -140,18 +141,63 @@ const isLegacyLeadsUser = (user) => {
   return user?.role === "admin" || (email && email === env.legacyLeadsAdminEmail);
 };
 
-const serializeLead = (lead) => ({
-  id: String(lead._id),
-  _id: lead._id,
-  name: trimString(lead.name),
-  email: trimString(lead.email).toLowerCase(),
-  businessName: trimString(lead.businessName),
-  source: trimString(lead.source) || "Manual Entry",
-  unsubscribed: Boolean(lead.unsubscribed),
-  unsubscribedAt: lead.unsubscribedAt || null,
-  unsubscribeReason: trimString(lead.unsubscribeReason),
-  createdAt: lead.createdAt || null,
+const escapeRegex = (value = "") => String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const normalizeGroupNames = (rawGroups, rawGroup) => {
+  const candidates = [];
+
+  if (Array.isArray(rawGroups)) {
+    candidates.push(...rawGroups);
+  } else if (typeof rawGroups === "string") {
+    candidates.push(...rawGroups.split(","));
+  }
+
+  if (typeof rawGroup === "string" && rawGroup.trim()) {
+    candidates.push(...rawGroup.split(","));
+  }
+
+  const seen = new Set();
+  const normalized = [];
+
+  for (const entry of candidates) {
+    if (typeof entry !== "string") continue;
+    const clean = entry.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push(clean);
+  }
+
+  return normalized;
+};
+
+const serializeGroup = (group) => ({
+  id: String(group._id),
+  _id: group._id,
+  name: trimString(group.name),
+  description: trimString(group.description),
+  createdAt: group.createdAt || null,
+  updatedAt: group.updatedAt || null,
 });
+
+const serializeLead = (lead) => {
+  const groups = normalizeGroupNames(lead.groups, lead.group);
+  return {
+    id: String(lead._id),
+    _id: lead._id,
+    name: trimString(lead.name),
+    email: trimString(lead.email).toLowerCase(),
+    businessName: trimString(lead.businessName),
+    source: trimString(lead.source) || "Manual Entry",
+    groups,
+    group: groups[0] || "",
+    unsubscribed: Boolean(lead.unsubscribed),
+    unsubscribedAt: lead.unsubscribedAt || null,
+    unsubscribeReason: trimString(lead.unsubscribeReason),
+    createdAt: lead.createdAt || null,
+  };
+};
 
 const serializeTemplate = (template) => ({
   id: String(template._id),
@@ -193,7 +239,7 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
 
   const [workspaceLeads, websiteLeads, partners] = await Promise.all([
     CampaignLead.find({ ownerId })
-      .select("name email businessName source unsubscribed unsubscribedAt unsubscribeReason createdAt")
+      .select("name email businessName source groups unsubscribed unsubscribedAt unsubscribeReason createdAt")
       .sort({ createdAt: -1 })
       .lean(),
     includeLegacy
@@ -217,6 +263,7 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       email: trimString(lead.email).toLowerCase(),
       businessName: trimString(lead.businessName),
       source: trimString(lead.source) || "Manual Entry",
+      groups: normalizeGroupNames(lead.groups),
       unsubscribed: Boolean(lead.unsubscribed),
       unsubscribedAt: lead.unsubscribedAt || null,
       unsubscribeReason: trimString(lead.unsubscribeReason),
@@ -229,6 +276,7 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       email: trimString(lead.email).toLowerCase(),
       businessName: trimString(lead.organizationName),
       source: trimString(lead.leadType || lead.source) || "website_lead",
+      groups: [],
       unsubscribed: false,
       unsubscribedAt: null,
       unsubscribeReason: "",
@@ -241,6 +289,7 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       email: trimString(partner.businessEmail).toLowerCase(),
       businessName: trimString(partner.companyName),
       source: trimString(partner.source) || "partner",
+      groups: [],
       unsubscribed: false,
       unsubscribedAt: null,
       unsubscribeReason: "",
@@ -262,6 +311,8 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       email: item.email,
       businessName: item.businessName,
       source: item.source,
+      groups: item.groups || [],
+      group: item.groups?.[0] || "",
       unsubscribed: Boolean(item.unsubscribed),
       unsubscribedAt: item.unsubscribedAt || null,
       unsubscribeReason: item.unsubscribeReason || "",
@@ -281,6 +332,7 @@ export const createCampaignLead = asyncHandler(async (req, res) => {
   const email = trimString(req.body.email).toLowerCase();
   const businessName = trimString(req.body.businessName);
   const source = trimString(req.body.source) || "Manual Entry";
+  const groups = normalizeGroupNames(req.body.groups, req.body.group);
 
   if (!EMAIL_REGEX.test(email)) {
     throw new ApiError(400, "Valid email is required");
@@ -297,12 +349,122 @@ export const createCampaignLead = asyncHandler(async (req, res) => {
     email,
     businessName,
     source,
+    groups,
   });
 
   res.status(201).json({
     success: true,
     message: "Contact created successfully.",
     data: serializeLead(lead),
+  });
+});
+
+export const updateCampaignLead = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new ApiError(400, "Invalid lead ID");
+  }
+
+  const updates = {};
+
+  if (req.body.groups !== undefined || req.body.group !== undefined) {
+    updates.groups = normalizeGroupNames(req.body.groups, req.body.group);
+  }
+  if (typeof req.body.name === "string") {
+    updates.name = trimString(req.body.name);
+  }
+  if (typeof req.body.businessName === "string") {
+    updates.businessName = trimString(req.body.businessName);
+  }
+  if (typeof req.body.source === "string" && trimString(req.body.source)) {
+    updates.source = trimString(req.body.source);
+  }
+
+  if (Object.keys(updates).length === 0) {
+    throw new ApiError(400, "At least one field to update is required");
+  }
+
+  const updated = await CampaignLead.findOneAndUpdate(
+    { _id: id, ownerId: req.user._id },
+    { $set: updates },
+    { new: true, runValidators: true },
+  );
+
+  if (!updated) {
+    throw new ApiError(404, "Contact not found");
+  }
+
+  res.status(200).json({
+    success: true,
+    message: "Contact updated successfully.",
+    data: serializeLead(updated),
+  });
+});
+
+export const getContactGroups = asyncHandler(async (req, res) => {
+  const groups = await ContactGroup.find({ ownerId: req.user._id })
+    .sort({ createdAt: -1 })
+    .lean();
+
+  res.status(200).json({
+    success: true,
+    data: groups.map(serializeGroup),
+  });
+});
+
+export const createContactGroup = asyncHandler(async (req, res) => {
+  const ownerId = req.user._id;
+  const name = trimString(req.body.name);
+  const description = trimString(req.body.description);
+
+  if (!name) {
+    throw new ApiError(400, "Group name is required");
+  }
+
+  const normalizedName = name.toLowerCase();
+  const existing = await ContactGroup.findOne({ ownerId, normalizedName }).lean();
+  if (existing) {
+    throw new ApiError(409, `Group "${name}" already exists.`);
+  }
+
+  const group = await ContactGroup.create({
+    ownerId,
+    name,
+    normalizedName,
+    description,
+  });
+
+  res.status(201).json({
+    success: true,
+    message: "Group created successfully.",
+    data: serializeGroup(group),
+  });
+});
+
+export const deleteContactGroup = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new ApiError(400, "Invalid group ID");
+  }
+
+  const group = await ContactGroup.findOneAndDelete({
+    _id: id,
+    ownerId: req.user._id,
+  });
+
+  if (!group) {
+    throw new ApiError(404, "Group not found");
+  }
+
+  const exactGroupRegex = new RegExp(`^${escapeRegex(group.name)}$`, "i");
+  await CampaignLead.updateMany(
+    { ownerId: req.user._id, groups: exactGroupRegex },
+    { $pull: { groups: exactGroupRegex } },
+  );
+
+  res.status(200).json({
+    success: true,
+    message: "Group deleted.",
   });
 });
 

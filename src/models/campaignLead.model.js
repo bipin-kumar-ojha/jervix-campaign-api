@@ -34,6 +34,11 @@ const campaignLeadSchema = new mongoose.Schema(
       default: "Manual Entry",
     },
 
+    groups: {
+      type: [String],
+      default: [],
+    },
+
     unsubscribed: {
       type: Boolean,
       default: false,
@@ -58,6 +63,7 @@ const campaignLeadSchema = new mongoose.Schema(
 
 campaignLeadSchema.index({ ownerId: 1, email: 1 }, { unique: true });
 campaignLeadSchema.index({ ownerId: 1, createdAt: -1 });
+campaignLeadSchema.index({ ownerId: 1, groups: 1 });
 
 export const CampaignLead = mongoose.model("CampaignLead", campaignLeadSchema);
 export default CampaignLead;

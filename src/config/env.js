@@ -28,6 +28,7 @@ const DEFAULT_CORS_ORIGINS = [
   "https://jervix.com",
   "https://www.jervix.com",
   "https://one.jervix.com",
+  "https://mail.jervix.com",
 ];
 
 const parseOrigins = (raw) => {

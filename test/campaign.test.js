@@ -19,6 +19,7 @@ const { env } = await import("../src/config/env.js");
 const { User } = await import("../src/models/user.model.js");
 const { AuditLog } = await import("../src/models/auditLog.model.js");
 const { CampaignLead } = await import("../src/models/campaignLead.model.js");
+const { ContactGroup } = await import("../src/models/contactGroup.model.js");
 const { WebsiteLead } = await import("../src/models/websiteLead.model.js");
 const { Partner } = await import("../src/models/partner.model.js");
 const { EmailTemplate } = await import("../src/models/emailTemplate.model.js");
@@ -143,9 +144,20 @@ test("Schemas define required fields, enums, defaults, and indexes", () => {
     email: "lead@acme.com",
   });
   assert.equal(lead.validateSync(), undefined);
+  assert.deepEqual(lead.groups, []);
   assert.equal(lead.unsubscribed, false);
   assert.equal(lead.unsubscribedAt, null);
   assert.equal(lead.unsubscribeReason, "");
+
+  const group = new ContactGroup({
+    ownerId: sampleUser._id,
+    name: "  Restaurant Partners  ",
+    description: "Food & hospitality leads",
+  });
+  assert.equal(group.validateSync(), undefined);
+  assert.equal(group.normalizedName, "restaurant partners");
+  const groupIndexes = ContactGroup.schema.indexes();
+  assert.ok(groupIndexes.some(([keys]) => keys.ownerId === 1 && keys.normalizedName === 1));
 
   const campaign = new EmailCampaign({
     ownerId: sampleUser._id,
@@ -198,7 +210,11 @@ test("All campaign endpoints require authentication (401)", async () => {
   const endpoints = [
     { method: "GET", url: "/api/v1/campaigns/leads" },
     { method: "POST", url: "/api/v1/campaigns/leads", body: { email: "a@b.com" } },
+    { method: "PUT", url: "/api/v1/campaigns/leads/6b213e1ff1f5b2027d9bcc99", body: { groups: ["VIP"] } },
     { method: "DELETE", url: "/api/v1/campaigns/leads/6b213e1ff1f5b2027d9bcc99" },
+    { method: "GET", url: "/api/v1/campaigns/groups" },
+    { method: "POST", url: "/api/v1/campaigns/groups", body: { name: "VIP" } },
+    { method: "DELETE", url: "/api/v1/campaigns/groups/6b213e1ff1f5b2027d9bcc99" },
     { method: "GET", url: "/api/v1/campaigns/templates" },
     { method: "GET", url: "/api/v1/campaigns/templates/6b213e1ff1f5b2027d9bcc99" },
     { method: "POST", url: "/api/v1/campaigns/templates", body: { name: "T", subject: "S", htmlContent: "<p>H</p>" } },
@@ -225,6 +241,7 @@ test("Leads CRUD scopes to owner and optionally merges legacy WebsiteLead/Partne
     leadFind: CampaignLead.find,
     leadFindOne: CampaignLead.findOne,
     leadCreate: CampaignLead.create,
+    leadUpdate: CampaignLead.findOneAndUpdate,
     leadDelete: CampaignLead.findOneAndDelete,
     websiteFind: WebsiteLead.find,
     partnerFind: Partner.find,
@@ -244,6 +261,7 @@ test("Leads CRUD scopes to owner and optionally merges legacy WebsiteLead/Partne
             email: "manual@acme.com",
             businessName: "Acme",
             source: "Manual Entry",
+            groups: ["Restaurant", "VIP"],
             unsubscribed: true,
             unsubscribedAt: "2026-12-19T08:00:00.000Z",
             unsubscribeReason: "I receive too many emails",
@@ -292,6 +310,17 @@ test("Leads CRUD scopes to owner and optionally merges legacy WebsiteLead/Partne
     ...payload,
     createdAt: "2026-12-20T12:00:00.000Z",
   });
+  CampaignLead.findOneAndUpdate = async (filter, update) =>
+    filter._id === "665200000000000000000030"
+      ? {
+          _id: filter._id,
+          name: "Neha",
+          email: "neha@delta.io",
+          businessName: "Delta Corp",
+          source: "Manual Entry",
+          ...update.$set,
+        }
+      : null;
   CampaignLead.findOneAndDelete = async (filter) =>
     filter._id === "665200000000000000000030" ? { _id: filter._id } : null;
 
@@ -304,21 +333,57 @@ test("Leads CRUD scopes to owner and optionally merges legacy WebsiteLead/Partne
     assert.equal(capturedOwnerFilter?.ownerId, adminUser._id);
     assert.equal(listRes.json?.data?.length, 2);
     assert.equal(listRes.json.data[0].email, "manual@acme.com");
+    assert.deepEqual(listRes.json.data[0].groups, ["Restaurant", "VIP"]);
+    assert.equal(listRes.json.data[0].group, "Restaurant");
     assert.equal(listRes.json.data[0].unsubscribed, true);
     assert.equal(listRes.json.data[0].unsubscribedAt, "2026-12-19T08:00:00.000Z");
     assert.equal(listRes.json.data[0].unsubscribeReason, "I receive too many emails");
     assert.equal(listRes.json.data[1].name, "Priya Nair");
+    assert.deepEqual(listRes.json.data[1].groups, []);
     assert.equal(listRes.json.data[1].unsubscribed, false);
 
     const createRes = await invokeApp({
       method: "POST",
       url: "/api/v1/campaigns/leads",
       headers,
-      body: { name: "Neha", email: "NEHA@DELTA.IO", businessName: "Delta Corp" },
+      body: {
+        name: "Neha",
+        email: "NEHA@DELTA.IO",
+        businessName: "Delta Corp",
+        groups: [" Healthcare ", "healthcare", "VIP"],
+      },
     });
     assert.equal(createRes.status, 201);
     assert.equal(createRes.json?.data?.email, "neha@delta.io");
     assert.equal(createRes.json?.data?.source, "Manual Entry");
+    assert.deepEqual(createRes.json?.data?.groups, ["Healthcare", "VIP"]);
+    assert.equal(createRes.json?.data?.group, "Healthcare");
+
+    const updateRes = await invokeApp({
+      method: "PUT",
+      url: "/api/v1/campaigns/leads/665200000000000000000030",
+      headers,
+      body: { groups: ["Institute", "College"], group: "institute" },
+    });
+    assert.equal(updateRes.status, 200);
+    assert.deepEqual(updateRes.json?.data?.groups, ["Institute", "College"]);
+    assert.equal(updateRes.json?.data?.group, "Institute");
+
+    const updateEmptyRes = await invokeApp({
+      method: "PUT",
+      url: "/api/v1/campaigns/leads/665200000000000000000030",
+      headers,
+      body: {},
+    });
+    assert.equal(updateEmptyRes.status, 400);
+
+    const updateMissingRes = await invokeApp({
+      method: "PUT",
+      url: "/api/v1/campaigns/leads/665200000000000000000999",
+      headers,
+      body: { groups: ["VIP"] },
+    });
+    assert.equal(updateMissingRes.status, 404);
 
     const delMissing = await invokeApp({
       method: "DELETE",
@@ -339,9 +404,111 @@ test("Leads CRUD scopes to owner and optionally merges legacy WebsiteLead/Partne
     CampaignLead.find = originals.leadFind;
     CampaignLead.findOne = originals.leadFindOne;
     CampaignLead.create = originals.leadCreate;
+    CampaignLead.findOneAndUpdate = originals.leadUpdate;
     CampaignLead.findOneAndDelete = originals.leadDelete;
     WebsiteLead.find = originals.websiteFind;
     Partner.find = originals.partnerFind;
+  }
+});
+
+test("GET/POST/DELETE /api/v1/campaigns/groups manage groups and remove deleted group from leads", async () => {
+  const restoreUser = mockUserFindOne(sampleUser);
+  const originals = {
+    find: ContactGroup.find,
+    findOne: ContactGroup.findOne,
+    create: ContactGroup.create,
+    findOneAndDelete: ContactGroup.findOneAndDelete,
+    leadUpdateMany: CampaignLead.updateMany,
+  };
+
+  let createdGroup = null;
+  let existingLookup = null;
+  let pulledCall = null;
+
+  ContactGroup.find = () => ({
+    sort() { return this; },
+    async lean() {
+      return [
+        {
+          _id: "665200000000000000000701",
+          name: "Restaurant",
+          description: "Food businesses",
+          createdAt: "2026-12-20T10:00:00.000Z",
+        },
+      ];
+    },
+  });
+  ContactGroup.findOne = () => ({
+    async lean() {
+      return existingLookup;
+    },
+  });
+  ContactGroup.create = async (payload) => {
+    createdGroup = { _id: "665200000000000000000702", ...payload };
+    return createdGroup;
+  };
+  ContactGroup.findOneAndDelete = async (filter) =>
+    filter._id === "665200000000000000000701"
+      ? { _id: filter._id, name: "Restaurant" }
+      : null;
+  CampaignLead.updateMany = async (filter, update) => {
+    pulledCall = { filter, update };
+    return { modifiedCount: 2 };
+  };
+
+  try {
+    const token = signAccessToken(sampleUser._id, 0);
+    const headers = { Authorization: `Bearer ${token}` };
+
+    const listRes = await invokeApp({ method: "GET", url: "/api/v1/campaigns/groups", headers });
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.json?.data?.[0]?.name, "Restaurant");
+    assert.equal(listRes.json?.data?.[0]?.id, "665200000000000000000701");
+
+    const createRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/campaigns/groups",
+      headers,
+      body: { name: "Healthcare", description: "Clinics & hospitals" },
+    });
+    assert.equal(createRes.status, 201);
+    assert.equal(createRes.json?.data?.name, "Healthcare");
+    assert.equal(createdGroup.normalizedName, "healthcare");
+    assert.equal(createdGroup.ownerId, sampleUser._id);
+
+    existingLookup = { _id: "665200000000000000000702" };
+    const dupRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/campaigns/groups",
+      headers,
+      body: { name: "healthcare" },
+    });
+    assert.equal(dupRes.status, 409);
+
+    const delMissing = await invokeApp({
+      method: "DELETE",
+      url: "/api/v1/campaigns/groups/665200000000000000000999",
+      headers,
+    });
+    assert.equal(delMissing.status, 404);
+
+    const delOk = await invokeApp({
+      method: "DELETE",
+      url: "/api/v1/campaigns/groups/665200000000000000000701",
+      headers,
+    });
+    assert.equal(delOk.status, 200);
+    assert.equal(pulledCall?.filter?.ownerId, sampleUser._id);
+    assert.ok(pulledCall?.update?.$pull?.groups instanceof RegExp);
+    assert.equal(pulledCall.update.$pull.groups.test("restaurant"), true);
+    assert.equal(pulledCall.update.$pull.groups.test("restaurants"), false);
+  } finally {
+    restoreUser();
+    ContactGroup.find = originals.find;
+    ContactGroup.findOne = originals.findOne;
+    ContactGroup.create = originals.create;
+    ContactGroup.findOneAndDelete = originals.findOneAndDelete;
+    CampaignLead.updateMany = originals.leadUpdateMany;
   }
 });
 
