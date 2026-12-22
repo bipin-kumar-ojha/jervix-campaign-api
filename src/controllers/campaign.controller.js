@@ -11,6 +11,12 @@ import { ApiError } from "../utils/ApiError.js";
 import { sendEmail } from "../services/mail.service.js";
 import { logAudit } from "../services/audit.service.js";
 import {
+  applyEventsToCampaign,
+  normalizeBrevoEvent,
+  syncCampaignWithBrevo,
+} from "../services/brevoEvents.service.js";
+import crypto from "crypto";
+import {
   buildUnsubscribeUrl,
   createUnsubscribeToken,
   verifyUnsubscribeToken,
@@ -244,6 +250,15 @@ const serializeCampaign = (campaign) => ({
   sent: campaign.sent,
   failed: campaign.failed,
   skipped: campaign.skipped ?? 0,
+  delivered: campaign.delivered ?? 0,
+  opened: campaign.opened ?? 0,
+  clicked: campaign.clicked ?? 0,
+  bounced: campaign.bounced ?? 0,
+  blocked: campaign.blocked ?? 0,
+  deferred: campaign.deferred ?? 0,
+  spam: campaign.spam ?? 0,
+  unsubscribed: campaign.unsubscribed ?? 0,
+  lastSyncedAt: campaign.lastSyncedAt || null,
   status: campaign.status,
   recipients: campaign.recipients || [],
   sentAt: campaign.sentAt,
@@ -872,6 +887,8 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
     }
   }
 
+  const campaignTag = `campaign:${campaign._id}`;
+
   for (let i = 0; i < deliverableEntries.length; i += BATCH_SIZE) {
     const batch = deliverableEntries.slice(i, i + BATCH_SIZE);
 
@@ -896,7 +913,7 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
         const mergedHtml = applyMergeTags(htmlContent, mergeContext, { escapeHtmlValues: true });
 
         try {
-          await sendEmail({
+          const sendResult = await sendEmail({
             to: recipient.email,
             from: sender.from,
             fromName: sender.fromName,
@@ -904,12 +921,16 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
             subject: mergedSubject,
             html: mergedHtml,
             headers: buildUnsubscribeHeaders(unsubscribeUrl),
+            tags: [campaignTag],
           });
           sentCount += 1;
           updatedRecipients[index] = {
             ...recipient,
             status: "Sent",
-            detail: "Delivered",
+            detail: "Accepted by Brevo (awaiting delivery status)",
+            messageId: trimString(sendResult?.messageId),
+            brevoEvent: sendResult?.messageId ? "request" : "",
+            lastEventAt: new Date(),
           };
         } catch (error) {
           failedCount += 1;
@@ -1001,5 +1022,151 @@ export const getCampaignHistoryById = asyncHandler(async (req, res) => {
   res.status(200).json({
     success: true,
     data: serializeCampaign(campaign),
+  });
+});
+
+export const syncCampaignStatus = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new ApiError(400, "Invalid campaign ID");
+  }
+
+  const campaign = await EmailCampaign.findOne({
+    _id: id,
+    ownerId: req.user._id,
+  });
+
+  if (!campaign) {
+    throw new ApiError(404, "Campaign not found");
+  }
+
+  const result = await syncCampaignWithBrevo(campaign);
+
+  res.status(200).json({
+    success: true,
+    message: `Synced ${result.updatedEventsCount} status update(s) from Brevo.`,
+    eventsProcessed: result.eventsProcessed,
+    updatedEventsCount: result.updatedEventsCount,
+    data: serializeCampaign(result.campaign),
+  });
+});
+
+export const syncAllCampaignStatuses = asyncHandler(async (req, res) => {
+  const campaigns = await EmailCampaign.find({ ownerId: req.user._id })
+    .sort({ createdAt: -1 })
+    .limit(20);
+
+  let updatedCampaigns = 0;
+  let totalUpdatedEvents = 0;
+  const synced = [];
+
+  for (const campaign of campaigns) {
+    try {
+      const result = await syncCampaignWithBrevo(campaign);
+      if (result.updatedEventsCount > 0) updatedCampaigns += 1;
+      totalUpdatedEvents += result.updatedEventsCount;
+      synced.push(serializeCampaign(result.campaign));
+    } catch (error) {
+      console.error(`Brevo sync failed for campaign ${campaign._id}:`, error.message);
+      synced.push(serializeCampaign(campaign));
+    }
+  }
+
+  res.status(200).json({
+    success: true,
+    message: `Synced ${synced.length} campaign(s) (${totalUpdatedEvents} status update(s)).`,
+    updatedCampaigns,
+    totalUpdatedEvents,
+    data: synced,
+  });
+});
+
+const verifyWebhookSecret = (req) => {
+  const configuredSecret = process.env.BREVO_WEBHOOK_SECRET?.trim();
+  if (!configuredSecret) return true;
+
+  const providedSecret = String(
+    req.headers["x-brevo-webhook-secret"] || req.query?.secret || "",
+  ).trim();
+
+  if (!providedSecret) return false;
+  const a = Buffer.from(providedSecret, "utf8");
+  const b = Buffer.from(configuredSecret, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+};
+
+export const handleBrevoWebhook = asyncHandler(async (req, res) => {
+  if (!verifyWebhookSecret(req)) {
+    throw new ApiError(401, "Invalid webhook secret");
+  }
+
+  const rawEvents = Array.isArray(req.body) ? req.body : [req.body];
+  let matched = 0;
+  let updated = 0;
+
+  for (const rawEvent of rawEvents) {
+    const normalized = normalizeBrevoEvent(rawEvent);
+    if (!normalized) continue;
+
+    let campaign = null;
+
+    if (normalized.messageId) {
+      campaign = await EmailCampaign.findOne({ "recipients.messageId": normalized.messageId });
+    }
+
+    if (!campaign && normalized.tag?.startsWith("campaign:")) {
+      const tagCampaignId = normalized.tag.slice("campaign:".length);
+      if (mongoose.Types.ObjectId.isValid(tagCampaignId)) {
+        campaign = await EmailCampaign.findById(tagCampaignId);
+      }
+    }
+
+    if (!campaign && normalized.email) {
+      campaign = await EmailCampaign.findOne({ "recipients.email": normalized.email })
+        .sort({ sentAt: -1, createdAt: -1 });
+    }
+
+    if (!campaign) continue;
+    matched += 1;
+
+    const result = applyEventsToCampaign(campaign, [rawEvent]);
+    if (result.updatedEventsCount > 0) {
+      updated += 1;
+      await EmailCampaign.findByIdAndUpdate(campaign._id, {
+        $set: {
+          recipients: result.recipients,
+          ...result.counters,
+          lastSyncedAt: new Date(),
+        },
+      });
+    }
+
+    if (normalized.status === "Unsubscribed" && campaign.ownerId && normalized.email) {
+      await CampaignLead.findOneAndUpdate(
+        { ownerId: campaign.ownerId, email: normalized.email },
+        {
+          $set: {
+            unsubscribed: true,
+            unsubscribedAt: normalized.eventDate,
+            unsubscribeReason: "Unsubscribed via Brevo",
+          },
+          $setOnInsert: {
+            ownerId: campaign.ownerId,
+            email: normalized.email,
+            name: "",
+            businessName: "",
+            source: "Unsubscribe",
+          },
+        },
+        { upsert: true },
+      ).catch(() => null);
+    }
+  }
+
+  res.status(200).json({
+    success: true,
+    matched,
+    updated,
   });
 });

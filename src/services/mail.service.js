@@ -4,6 +4,7 @@ import dotenv from "dotenv";
 dotenv.config({ quiet: true });
 
 const BREVO_API_URL = "https://api.brevo.com/v3/smtp/email";
+const BREVO_EVENTS_API_URL = "https://api.brevo.com/v3/smtp/statistics/events";
 let smtpTransporter;
 
 const getBrevoApiKey = () => process.env.BREVO_API_KEY?.trim();
@@ -100,13 +101,14 @@ const getSmtpTransporter = () => {
   return smtpTransporter;
 };
 
-const getMailMessage = ({ to, subject, html, from, fromName, replyTo, headers }) => ({
+const getMailMessage = ({ to, subject, html, from, fromName, replyTo, headers, tags }) => ({
   to,
   from: getSender(fromName, from),
   replyTo: replyTo || process.env.MAIL_REPLY_TO?.trim() || "support@jervix.com",
   subject,
   html,
   ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+  ...(Array.isArray(tags) && tags.length > 0 ? { tags } : {}),
 });
 
 const formatTransportError = (error) =>
@@ -124,6 +126,7 @@ const postBrevoEmail = async (apiKey, message) => {
     subject: message.subject,
     htmlContent: message.html,
     ...(message.headers ? { headers: message.headers } : {}),
+    ...(message.tags ? { tags: message.tags } : {}),
   };
 
   const response = await fetch(BREVO_API_URL, {
@@ -198,12 +201,12 @@ const sendWithSmtp = async (message) => {
   });
 };
 
-export const sendEmail = async ({ to, subject, html, from, fromName, replyTo, headers }) => {
+export const sendEmail = async ({ to, subject, html, from, fromName, replyTo, headers, tags }) => {
   if (!from && !getDefaultSenderString()) {
     throw new Error("MAIL_FROM or BREVO_FROM_EMAIL is not configured");
   }
 
-  const message = getMailMessage({ to, subject, html, from, fromName, replyTo, headers });
+  const message = getMailMessage({ to, subject, html, from, fromName, replyTo, headers, tags });
 
   try {
     return await sendWithBrevo(message, { fromName });
@@ -231,4 +234,60 @@ export const sendEmail = async ({ to, subject, html, from, fromName, replyTo, he
       throw combinedError;
     }
   }
+};
+
+export const fetchBrevoEvents = async ({
+  startDate,
+  endDate,
+  messageId,
+  tag,
+  email,
+  limit = 1000,
+  offset = 0,
+  sort = "desc",
+} = {}) => {
+  const apiKey = getBrevoApiKey();
+  if (!apiKey) {
+    const error = new Error("BREVO_API_KEY is not configured");
+    error.statusCode = 500;
+    throw error;
+  }
+
+  const params = new URLSearchParams();
+  params.set("limit", String(limit));
+  params.set("offset", String(offset));
+  params.set("sort", sort);
+  if (startDate) params.set("startDate", startDate);
+  if (endDate) params.set("endDate", endDate);
+  if (messageId) params.set("messageId", messageId);
+  if (tag) params.set("tags", tag);
+  if (email) params.set("email", email);
+
+  const response = await fetch(`${BREVO_EVENTS_API_URL}?${params.toString()}`, {
+    method: "GET",
+    headers: {
+      accept: "application/json",
+      "api-key": apiKey,
+    },
+    signal: AbortSignal.timeout(15000),
+  });
+
+  const responseText = await response.text();
+  let responseData = null;
+  try {
+    responseData = responseText ? JSON.parse(responseText) : null;
+  } catch {
+    responseData = null;
+  }
+
+  if (!response.ok) {
+    const error = new Error(
+      responseData?.message || responseData?.code || `Brevo events API error (${response.status})`,
+    );
+    error.statusCode = response.status === 401 || response.status === 403 ? 502 : response.status;
+    error.response = { status: response.status, body: responseData || responseText };
+    throw error;
+  }
+
+  return Array.isArray(responseData?.events) ? responseData.events : [];
 };

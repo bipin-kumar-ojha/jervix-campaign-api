@@ -137,7 +137,20 @@ test("Schemas define required fields, enums, defaults, and indexes", () => {
   assert.equal(tpl.isDefault, false);
 
   assert.deepEqual(CAMPAIGN_STATUSES, ["Draft", "Sending", "Completed"]);
-  assert.deepEqual(CAMPAIGN_RECIPIENT_STATUSES, ["Sent", "Failed", "Queued", "Skipped"]);
+  assert.deepEqual(CAMPAIGN_RECIPIENT_STATUSES, [
+    "Queued",
+    "Skipped",
+    "Sent",
+    "Deferred",
+    "Delivered",
+    "Opened",
+    "Clicked",
+    "Bounced",
+    "Blocked",
+    "Failed",
+    "Spam",
+    "Unsubscribed",
+  ]);
 
   const lead = new CampaignLead({
     ownerId: sampleUser._id,

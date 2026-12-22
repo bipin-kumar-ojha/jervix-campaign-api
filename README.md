@@ -77,8 +77,11 @@ All auth endpoints support both `Authorization: Bearer <token>` and HTTP-only co
 - `DELETE /templates/:id` — Delete template (protects `isDefault: true`)
 - `POST /test` — Send test email with sample merge tags (`Rohan Verma`, `FinScale Labs`, sample `{{unsubscribe_url}}`) and `List-Unsubscribe` header
 - `POST /send` — Batch-dispatch campaign (batches of 5, deduplicated, skips `unsubscribed: true` contacts with `status: "Skipped"`, merges per-recipient `{{unsubscribe_url}}`, sends `List-Unsubscribe` / `List-Unsubscribe-Post` headers, per-recipient error isolation, 2 MB JSON limit)
-- `GET /history` — List campaign history newest-first
+- `POST /webhooks/brevo` — **Public** Brevo transactional webhook receiver (optional `BREVO_WEBHOOK_SECRET` via `x-brevo-webhook-secret` header or `?secret=` query param). Updates recipient status live (`Delivered`, `Opened`, `First opening`, `Clicked`, `Bounced`, `Blocked`, `Deferred`, `Spam`, `Unsubscribed`) and syncs unsubscribes to `CampaignLead`.
+- `GET /history` — List campaign history newest-first with real Brevo engagement/delivery counters
+- `POST /history/sync` — Pull latest real statuses from Brevo's Events API for recent campaigns (max 20)
 - `GET /history/:id` — Get single campaign record with recipient delivery logs
+- `POST /history/:id/sync` — Pull latest real statuses from Brevo's Events API for a single campaign
 
 ### Client Follow-Ups & Outreach (`/api/v1/follow-ups` and `/api/follow-ups`, auth required)
 - `GET /` — List follow-up records owned by the authenticated user (sorted by `visitDate` desc, `createdAt` desc)

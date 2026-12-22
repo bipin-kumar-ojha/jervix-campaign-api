@@ -15,8 +15,11 @@ import {
   getContactGroups,
   getEmailTemplateById,
   getEmailTemplates,
+  handleBrevoWebhook,
   launchEmailCampaign,
   sendTestCampaignEmail,
+  syncAllCampaignStatuses,
+  syncCampaignStatus,
   unsubscribeCampaignLead,
   updateCampaignLead,
   updateEmailTemplate,
@@ -176,8 +179,9 @@ const unsubscribeValidation = [
   body("reason").optional({ values: "falsy" }).isString().withMessage("reason must be a string").trim().isLength({ max: 500 }),
 ];
 
-// Public endpoint: no auth required
+// Public endpoints: no auth required
 router.post("/unsubscribe", unsubscribeValidation, validateRequest, unsubscribeCampaignLead);
+router.post("/webhooks/brevo", handleBrevoWebhook);
 
 router.use(authMiddleware);
 
@@ -200,6 +204,8 @@ router.post("/test", sendTestValidation, validateRequest, sendTestCampaignEmail)
 router.post("/send", sendCampaignValidation, validateRequest, launchEmailCampaign);
 
 router.get("/history", getCampaignHistory);
+router.post("/history/sync", syncAllCampaignStatuses);
 router.get("/history/:id", idParamValidation, validateRequest, getCampaignHistoryById);
+router.post("/history/:id/sync", idParamValidation, validateRequest, syncCampaignStatus);
 
 export default router;

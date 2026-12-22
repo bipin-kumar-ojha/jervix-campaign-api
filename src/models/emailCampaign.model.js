@@ -1,7 +1,20 @@
 import mongoose from "mongoose";
 
 export const CAMPAIGN_STATUSES = ["Draft", "Sending", "Completed"];
-export const CAMPAIGN_RECIPIENT_STATUSES = ["Sent", "Failed", "Queued", "Skipped"];
+export const CAMPAIGN_RECIPIENT_STATUSES = [
+  "Queued",
+  "Skipped",
+  "Sent",
+  "Deferred",
+  "Delivered",
+  "Opened",
+  "Clicked",
+  "Bounced",
+  "Blocked",
+  "Failed",
+  "Spam",
+  "Unsubscribed",
+];
 
 const campaignRecipientSchema = new mongoose.Schema(
   {
@@ -30,6 +43,36 @@ const campaignRecipientSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: "",
+    },
+    messageId: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    brevoEvent: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    lastEventAt: {
+      type: Date,
+      default: null,
+    },
+    deliveredAt: {
+      type: Date,
+      default: null,
+    },
+    openedAt: {
+      type: Date,
+      default: null,
+    },
+    clickedAt: {
+      type: Date,
+      default: null,
+    },
+    bouncedAt: {
+      type: Date,
+      default: null,
     },
   },
   { _id: false },
@@ -94,6 +137,51 @@ const emailCampaignSchema = new mongoose.Schema(
       default: 0,
     },
 
+    delivered: {
+      type: Number,
+      default: 0,
+    },
+
+    opened: {
+      type: Number,
+      default: 0,
+    },
+
+    clicked: {
+      type: Number,
+      default: 0,
+    },
+
+    bounced: {
+      type: Number,
+      default: 0,
+    },
+
+    blocked: {
+      type: Number,
+      default: 0,
+    },
+
+    deferred: {
+      type: Number,
+      default: 0,
+    },
+
+    spam: {
+      type: Number,
+      default: 0,
+    },
+
+    unsubscribed: {
+      type: Number,
+      default: 0,
+    },
+
+    lastSyncedAt: {
+      type: Date,
+      default: null,
+    },
+
     status: {
       type: String,
       enum: CAMPAIGN_STATUSES,
@@ -123,6 +211,7 @@ const emailCampaignSchema = new mongoose.Schema(
 
 emailCampaignSchema.index({ ownerId: 1, createdAt: -1 });
 emailCampaignSchema.index({ createdAt: -1 });
+emailCampaignSchema.index({ "recipients.messageId": 1 }, { sparse: true });
 
 export const EmailCampaign = mongoose.model("EmailCampaign", emailCampaignSchema);
 export default EmailCampaign;
