@@ -22,6 +22,7 @@ const { CampaignLead } = await import("../src/models/campaignLead.model.js");
 const { EmailCampaign } = await import("../src/models/emailCampaign.model.js");
 const {
   applyEventsToCampaign,
+  buildSafeBrevoDateRange,
   normalizeBrevoEvent,
   recalculateCampaignCounters,
 } = await import("../src/services/brevoEvents.service.js");
@@ -106,12 +107,22 @@ test("normalizeBrevoEvent maps Brevo REST and webhook event names to accurate st
   assert.equal(normalizeBrevoEvent({ event: "unique_opened" }).status, "Opened");
   assert.equal(normalizeBrevoEvent({ event: "clicks", link: "https://jervix.com" }).status, "Clicked");
   assert.equal(normalizeBrevoEvent({ event: "delivered" }).status, "Delivered");
+  assert.equal(normalizeBrevoEvent({ event: "loadedByProxy" }).status, "Delivered");
+  assert.equal(normalizeBrevoEvent({ event: "loadedByProxy" }).detail, "Delivered (loaded by proxy)");
   assert.equal(normalizeBrevoEvent({ event: "requests" }).status, "Sent");
   assert.equal(normalizeBrevoEvent({ event: "blocked" }).status, "Blocked");
   assert.equal(normalizeBrevoEvent({ event: "invalid" }).detail, "Invalid email");
   assert.equal(normalizeBrevoEvent({ event: "deferred" }).status, "Deferred");
   assert.equal(normalizeBrevoEvent({ event: "spam" }).status, "Spam");
   assert.equal(normalizeBrevoEvent({ event: "unsubscribed" }).status, "Unsubscribed");
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const range = buildSafeBrevoDateRange("2026-12-20T10:00:00.000Z");
+  assert.equal(range.endDate, todayIso);
+  assert.ok(range.startDate <= range.endDate);
+  const futureRange = buildSafeBrevoDateRange(Date.now() + 5 * 24 * 60 * 60 * 1000);
+  assert.equal(futureRange.endDate, todayIso);
+  assert.equal(futureRange.startDate, todayIso);
 });
 
 test("applyEventsToCampaign enforces precedence, retains timestamps, skips Skipped, and matches legacy emails", () => {
@@ -156,6 +167,55 @@ test("applyEventsToCampaign enforces precedence, retains timestamps, skips Skipp
   assert.equal(counters.failed, 1);
   assert.equal(counters.skipped, 1);
   assert.equal(counters.sent, 2);
+
+  // Legacy subject matching prevents cross-campaign event leakage & fixes stale "Delivered" detail
+  const salonCampaign = {
+    _id: "6b2a6e4ecbc622c6a6a4e199",
+    subject: "Free first page website design for {{business_name}} (Till 31st Dec)",
+    sentAt: "2026-12-22T12:34:23.564Z",
+    recipients: [
+      {
+        name: "Amrit Singh",
+        email: "style@dopulencesalon.com",
+        businessName: "D'opulence Privy",
+        status: "Sent",
+        detail: "Delivered",
+      },
+      {
+        name: "Bipin Kumar",
+        email: "bipinkumarojha123@gmail.com",
+        businessName: "Jervix Technologies",
+        status: "Sent",
+        detail: "Delivered",
+      },
+    ],
+  };
+
+  const salonResult = applyEventsToCampaign(salonCampaign, [
+    {
+      email: "style@dopulencesalon.com",
+      event: "requests",
+      subject: "Free first page website design for D'opulence Privy (Till 31st Dec)",
+      date: "2026-12-22T12:34:23.594Z",
+    },
+    {
+      email: "bipinkumarojha123@gmail.com",
+      event: "opened",
+      subject: "A completely different campaign subject",
+      date: "2026-12-22T12:40:00.000Z",
+    },
+    {
+      email: "bipinkumarojha123@gmail.com",
+      event: "requests",
+      subject: "Free first page website design for Jervix Technologies (Till 31st Dec)",
+      date: "2026-12-22T12:35:00.000Z",
+    },
+  ]);
+
+  assert.equal(salonResult.recipients[0].status, "Sent");
+  assert.equal(salonResult.recipients[0].detail, "Sent"); // fixed stale "Delivered"
+  assert.equal(salonResult.recipients[1].status, "Sent"); // did NOT leak open from other campaign
+  assert.equal(salonResult.recipients[1].detail, "Sent");
 });
 
 test("POST /api/v1/campaigns/history/:id/sync fetches Brevo events and updates statuses", async () => {
@@ -207,6 +267,9 @@ test("POST /api/v1/campaigns/history/:id/sync fetches Brevo events and updates s
 
     assert.equal(res.status, 200);
     assert.match(fetchedUrls[0], /api\.brevo\.com\/v3\/smtp\/statistics\/events/);
+    const parsedUrl = new URL(fetchedUrls[0]);
+    const todayIso = new Date().toISOString().slice(0, 10);
+    assert.ok((parsedUrl.searchParams.get("endDate") || "") <= todayIso);
     assert.equal(res.json?.data?.bounced, 1);
     assert.equal(res.json?.data?.failed, 1);
     assert.equal(res.json?.data?.opened, 1);
@@ -280,5 +343,80 @@ test("POST /api/v1/campaigns/webhooks/brevo verifies optional secret, updates re
     CampaignLead.findOneAndUpdate = originals.leadUpsert;
     if (originals.secret === undefined) delete process.env.BREVO_WEBHOOK_SECRET;
     else process.env.BREVO_WEBHOOK_SECRET = originals.secret;
+  }
+});
+
+test("GET /api/v1/campaigns/history auto-syncs stale campaigns from Brevo in one batched fetch", async () => {
+  const originals = {
+    userFindOne: User.findOne,
+    campaignFind: EmailCampaign.find,
+    campaignUpdate: EmailCampaign.findByIdAndUpdate,
+    fetch: globalThis.fetch,
+  };
+
+  User.findOne = () => ({ select() { return this; }, async lean() { return sampleUser; } });
+  const staleCampaign = {
+    _id: "6b2a6e4ecbc622c6a6a4e199",
+    ownerId: sampleUser._id,
+    campaignTitle: "Bihar Salons",
+    subject: "Free first page website design for {{business_name}} (Till 31st Dec)",
+    sentAt: "2026-12-22T12:34:23.564Z",
+    lastSyncedAt: null,
+    recipients: [
+      {
+        name: "Amrit Singh",
+        email: "style@dopulencesalon.com",
+        businessName: "D'opulence Privy",
+        status: "Sent",
+        detail: "Delivered",
+      },
+    ],
+  };
+
+  EmailCampaign.find = () => ({
+    sort() { return this; },
+    async lean() { return [staleCampaign]; },
+  });
+  EmailCampaign.findByIdAndUpdate = async (id, update) => ({ ...staleCampaign, ...update.$set });
+
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    return new Response(
+      JSON.stringify({
+        events: [
+          {
+            email: "style@dopulencesalon.com",
+            event: "hardBounces",
+            reason: "550 5.1.1 User does not exist",
+            subject: "Free first page website design for D'opulence Privy (Till 31st Dec)",
+            date: "2026-12-22T12:34:25.000Z",
+          },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+
+  try {
+    const token = signAccessToken(sampleUser._id, 0);
+    const res = await invokeApp({
+      method: "GET",
+      url: "/api/v1/campaigns/history",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    assert.equal(res.status, 200);
+    assert.equal(fetchCalls, 1);
+    assert.equal(res.json?.data?.[0]?.bounced, 1);
+    assert.equal(res.json?.data?.[0]?.failed, 1);
+    assert.equal(res.json?.data?.[0]?.recipients?.[0]?.status, "Bounced");
+    assert.match(res.json?.data?.[0]?.recipients?.[0]?.detail, /Hard bounce/);
+    assert.ok(res.json?.data?.[0]?.lastSyncedAt);
+  } finally {
+    User.findOne = originals.userFindOne;
+    EmailCampaign.find = originals.campaignFind;
+    EmailCampaign.findByIdAndUpdate = originals.campaignUpdate;
+    globalThis.fetch = originals.fetch;
   }
 });

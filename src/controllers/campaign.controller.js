@@ -13,8 +13,18 @@ import { logAudit } from "../services/audit.service.js";
 import {
   applyEventsToCampaign,
   normalizeBrevoEvent,
+  syncCampaignsBatchWithBrevo,
   syncCampaignWithBrevo,
 } from "../services/brevoEvents.service.js";
+
+const AUTO_SYNC_TTL_MS = 2 * 60 * 1000;
+const isCampaignSyncStale = (campaign, forceSync = false) => {
+  if (forceSync) return true;
+  if (!campaign?.lastSyncedAt) return true;
+  const lastMs = new Date(campaign.lastSyncedAt).getTime();
+  if (Number.isNaN(lastMs)) return true;
+  return Date.now() - lastMs >= AUTO_SYNC_TTL_MS;
+};
 import crypto from "crypto";
 import {
   buildUnsubscribeUrl,
@@ -994,9 +1004,28 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
 });
 
 export const getCampaignHistory = asyncHandler(async (req, res) => {
-  const campaigns = await EmailCampaign.find({ ownerId: req.user._id })
+  let campaigns = await EmailCampaign.find({ ownerId: req.user._id })
     .sort({ createdAt: -1 })
     .lean();
+
+  const skipSync = String(req.query.sync || "").toLowerCase() === "false";
+  const forceSync = String(req.query.sync || "").toLowerCase() === "true";
+
+  if (!skipSync && process.env.BREVO_API_KEY?.trim() && campaigns.length > 0) {
+    const staleCandidates = campaigns
+      .slice(0, 20)
+      .filter((c) => isCampaignSyncStale(c, forceSync));
+
+    if (staleCandidates.length > 0) {
+      try {
+        const result = await syncCampaignsBatchWithBrevo(staleCandidates);
+        const byId = new Map(result.campaigns.map((c) => [String(c._id), c]));
+        campaigns = campaigns.map((c) => byId.get(String(c._id)) || c);
+      } catch (error) {
+        console.error("Auto Brevo history sync failed:", error.message);
+      }
+    }
+  }
 
   res.status(200).json({
     success: true,
@@ -1010,13 +1039,25 @@ export const getCampaignHistoryById = asyncHandler(async (req, res) => {
     throw new ApiError(400, "Invalid campaign ID");
   }
 
-  const campaign = await EmailCampaign.findOne({
+  let campaign = await EmailCampaign.findOne({
     _id: id,
     ownerId: req.user._id,
   }).lean();
 
   if (!campaign) {
     throw new ApiError(404, "Campaign not found");
+  }
+
+  const skipSync = String(req.query.sync || "").toLowerCase() === "false";
+  const forceSync = String(req.query.sync || "").toLowerCase() === "true";
+
+  if (!skipSync && process.env.BREVO_API_KEY?.trim() && isCampaignSyncStale(campaign, forceSync)) {
+    try {
+      const result = await syncCampaignWithBrevo(campaign);
+      campaign = result.campaign;
+    } catch (error) {
+      console.error(`Auto Brevo sync failed for campaign ${campaign._id}:`, error.message);
+    }
   }
 
   res.status(200).json({
@@ -1056,27 +1097,15 @@ export const syncAllCampaignStatuses = asyncHandler(async (req, res) => {
     .sort({ createdAt: -1 })
     .limit(20);
 
-  let updatedCampaigns = 0;
-  let totalUpdatedEvents = 0;
-  const synced = [];
-
-  for (const campaign of campaigns) {
-    try {
-      const result = await syncCampaignWithBrevo(campaign);
-      if (result.updatedEventsCount > 0) updatedCampaigns += 1;
-      totalUpdatedEvents += result.updatedEventsCount;
-      synced.push(serializeCampaign(result.campaign));
-    } catch (error) {
-      console.error(`Brevo sync failed for campaign ${campaign._id}:`, error.message);
-      synced.push(serializeCampaign(campaign));
-    }
-  }
+  const result = await syncCampaignsBatchWithBrevo(campaigns);
+  const synced = result.campaigns.map(serializeCampaign);
 
   res.status(200).json({
     success: true,
-    message: `Synced ${synced.length} campaign(s) (${totalUpdatedEvents} status update(s)).`,
-    updatedCampaigns,
-    totalUpdatedEvents,
+    message: `Synced ${synced.length} campaign(s) (${result.totalUpdatedEvents} status update(s)).`,
+    updatedCampaigns: result.updatedCampaigns,
+    totalUpdatedEvents: result.totalUpdatedEvents,
+    eventsProcessed: result.eventsProcessed,
     data: synced,
   });
 });

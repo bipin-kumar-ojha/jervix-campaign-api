@@ -7,6 +7,8 @@ const EVENT_STATUS_MAP = {
   sent: { status: "Sent", label: "Sent", rank: 1 },
   deferred: { status: "Deferred", label: "Deferred", rank: 2 },
   delivered: { status: "Delivered", label: "Delivered", rank: 3 },
+  loadedbyproxy: { status: "Delivered", label: "Delivered (loaded by proxy)", rank: 3 },
+  loaded_by_proxy: { status: "Delivered", label: "Delivered (loaded by proxy)", rank: 3 },
   opened: { status: "Opened", label: "Opened", rank: 4 },
   firstopening: { status: "Opened", label: "First opening", rank: 4 },
   first_opening: { status: "Opened", label: "First opening", rank: 4 },
@@ -49,11 +51,31 @@ const STATUS_RANK = {
 
 const normalizeMessageId = (value = "") => String(value || "").trim();
 const normalizeEmail = (value = "") => String(value || "").trim().toLowerCase();
+const normalizeSubject = (value = "") => String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
+
+const mergeSubjectForRecipient = (subject = "", recipient = {}) => {
+  const safeName = String(recipient?.name || "").trim() || "Partner";
+  const safeBusinessName = String(recipient?.businessName || "").trim() || "Your Business";
+  return String(subject)
+    .replace(/\{\{\s*name\s*\}\}/gi, () => safeName)
+    .replace(/\{\{\s*business_name\s*\}\}/gi, () => safeBusinessName);
+};
 
 const formatDateISO = (date) => {
   const d = new Date(date);
   if (Number.isNaN(d.getTime())) return new Date().toISOString().slice(0, 10);
   return d.toISOString().slice(0, 10);
+};
+
+// Brevo rejects endDate > current date with HTTP 400 ("End date should not be greater than current date")
+export const buildSafeBrevoDateRange = (earliestSentAt) => {
+  const todayIso = formatDateISO(Date.now());
+  const startMs = earliestSentAt ? new Date(earliestSentAt).getTime() : Date.now() - 30 * 24 * 60 * 60 * 1000;
+  const startIso = formatDateISO(Number.isNaN(startMs) ? Date.now() - 30 * 24 * 60 * 60 * 1000 : startMs);
+  return {
+    startDate: startIso > todayIso ? todayIso : startIso,
+    endDate: todayIso,
+  };
 };
 
 export const normalizeBrevoEvent = (raw = {}) => {
@@ -88,6 +110,7 @@ export const normalizeBrevoEvent = (raw = {}) => {
     detail,
     email: normalizeEmail(raw.email),
     messageId: normalizeMessageId(raw.messageId || raw["message-id"]),
+    subject: normalizeSubject(raw.subject),
     tag: String(raw.tag || (Array.isArray(raw.tags) ? raw.tags[0] : "") || "").trim(),
     eventDate,
   };
@@ -209,11 +232,17 @@ const applyNormalizedEventToRecipient = (recipient, event) => {
   const prevEventTime = recipient.lastEventAt ? new Date(recipient.lastEventAt).getTime() : 0;
   const nextEventTime = event.eventDate.getTime();
 
-  // Promote status if higher rank, or refresh detail if same rank & newer timestamp
+  // Promote status if higher rank, refresh detail if same rank & newer timestamp,
+  // or fix legacy placeholder detail ("Delivered" saved when status was still "Sent").
   const isUpgrade = event.rank > currentRank;
   const isSameRankNewer = event.rank === currentRank && nextEventTime >= prevEventTime;
+  const isStalePlaceholderDetail =
+    event.rank === currentRank
+    && recipient.status === "Sent"
+    && recipient.detail === "Delivered"
+    && event.detail !== "Delivered";
 
-  if (isUpgrade || isSameRankNewer) {
+  if (isUpgrade || isSameRankNewer || isStalePlaceholderDetail) {
     recipient.status = event.status;
     recipient.detail = event.detail;
     recipient.brevoEvent = event.rawEvent;
@@ -234,12 +263,16 @@ export const applyEventsToCampaign = (campaign, rawEvents = []) => {
 
   const byMessageId = new Map();
   const byEmail = new Map();
+  const mergedSubjects = new Map();
 
   recipients.forEach((recipient, idx) => {
     const mid = normalizeMessageId(recipient.messageId);
     if (mid) byMessageId.set(mid, idx);
     const email = normalizeEmail(recipient.email);
     if (email) byEmail.set(email, idx);
+    if (campaign.subject) {
+      mergedSubjects.set(idx, normalizeSubject(mergeSubjectForRecipient(campaign.subject, recipient)));
+    }
   });
 
   const sentTimeMs = campaign.sentAt
@@ -266,14 +299,24 @@ export const applyEventsToCampaign = (campaign, rawEvents = []) => {
     } else if (event.tag === campaignTag && event.email && byEmail.has(event.email)) {
       idx = byEmail.get(event.email);
     } else if (event.email && byEmail.has(event.email)) {
-      const candidate = recipients[byEmail.get(event.email)];
+      const candidateIdx = byEmail.get(event.email);
+      const candidate = recipients[candidateIdx];
       // Fallback for legacy campaigns sent before messageId/tags were saved:
-      // only match events after the campaign was sent and without a conflicting messageId.
+      // only match events after the campaign was sent, without a conflicting messageId,
+      // and matching the merged subject line when both are available (prevents cross-campaign leaks).
       const hasConflictingMessageId = Boolean(
         candidate.messageId && event.messageId && candidate.messageId !== event.messageId,
       );
-      if (!hasConflictingMessageId && event.eventDate.getTime() >= minMatchTimeMs) {
-        idx = byEmail.get(event.email);
+      const expectedSubject = mergedSubjects.get(candidateIdx) || "";
+      const hasConflictingSubject = Boolean(
+        expectedSubject && event.subject && expectedSubject !== event.subject,
+      );
+      if (
+        !hasConflictingMessageId
+        && !hasConflictingSubject
+        && event.eventDate.getTime() >= minMatchTimeMs
+      ) {
+        idx = candidateIdx;
       }
     }
 
@@ -287,36 +330,36 @@ export const applyEventsToCampaign = (campaign, rawEvents = []) => {
   return { recipients, counters, updatedEventsCount };
 };
 
+const fetchEventsForDateRange = async ({ startDate, endDate, maxPages = 5 }) => {
+  const collected = [];
+  for (let page = 0; page < maxPages; page += 1) {
+    const batch = await fetchBrevoEvents({
+      startDate,
+      endDate,
+      limit: 1000,
+      offset: page * 1000,
+    });
+    collected.push(...batch);
+    if (batch.length < 1000) break;
+  }
+  return collected;
+};
+
 export const syncCampaignWithBrevo = async (campaign) => {
   const sentAt = campaign.sentAt ? new Date(campaign.sentAt) : new Date(campaign.createdAt || Date.now());
-  const startDateObj = new Date(sentAt.getTime() - 24 * 60 * 60 * 1000);
-  const endDateObj = new Date(Date.now() + 24 * 60 * 60 * 1000);
-  const startDate = formatDateISO(startDateObj);
-  const endDate = formatDateISO(endDateObj);
+  const { startDate, endDate } = buildSafeBrevoDateRange(sentAt.getTime() - 24 * 60 * 60 * 1000);
   const campaignTag = `campaign:${campaign._id}`;
 
   const hasAnyMessageId = (campaign.recipients || []).some((r) => Boolean(r?.messageId));
 
   let events = [];
   if (hasAnyMessageId) {
-    // First try fast single fetch by campaign tag
     events = await fetchBrevoEvents({ tag: campaignTag, startDate, endDate, limit: 1000 });
   }
 
-  // Fallback / legacy campaigns: fetch by date window (up to 3 pages of 1000)
+  // Fallback / legacy campaigns: fetch by valid date window (never future endDate)
   if (events.length === 0) {
-    const collected = [];
-    for (let page = 0; page < 3; page += 1) {
-      const batch = await fetchBrevoEvents({
-        startDate,
-        endDate,
-        limit: 1000,
-        offset: page * 1000,
-      });
-      collected.push(...batch);
-      if (batch.length < 1000) break;
-    }
-    events = collected;
+    events = await fetchEventsForDateRange({ startDate, endDate, maxPages: 5 });
   }
 
   const { recipients, counters, updatedEventsCount } = applyEventsToCampaign(campaign, events);
@@ -343,5 +386,57 @@ export const syncCampaignWithBrevo = async (campaign) => {
     },
     eventsProcessed: events.length,
     updatedEventsCount,
+  };
+};
+
+export const syncCampaignsBatchWithBrevo = async (campaigns = []) => {
+  if (!Array.isArray(campaigns) || campaigns.length === 0) {
+    return { campaigns: [], updatedCampaigns: 0, totalUpdatedEvents: 0, eventsProcessed: 0 };
+  }
+
+  const earliestSentMs = campaigns.reduce((min, c) => {
+    const t = new Date(c.sentAt || c.createdAt || Date.now()).getTime();
+    return Number.isNaN(t) ? min : Math.min(min, t);
+  }, Date.now());
+
+  const { startDate, endDate } = buildSafeBrevoDateRange(earliestSentMs - 24 * 60 * 60 * 1000);
+  const events = await fetchEventsForDateRange({ startDate, endDate, maxPages: 5 });
+  const lastSyncedAt = new Date();
+
+  let updatedCampaigns = 0;
+  let totalUpdatedEvents = 0;
+  const synced = [];
+
+  for (const campaign of campaigns) {
+    const { recipients, counters, updatedEventsCount } = applyEventsToCampaign(campaign, events);
+    totalUpdatedEvents += updatedEventsCount;
+    if (updatedEventsCount > 0) updatedCampaigns += 1;
+
+    await EmailCampaign.findByIdAndUpdate(
+      campaign._id,
+      {
+        $set: {
+          recipients,
+          ...counters,
+          lastSyncedAt,
+        },
+      },
+      { new: false },
+    );
+
+    const baseObj = typeof campaign.toObject === "function" ? campaign.toObject() : campaign;
+    synced.push({
+      ...baseObj,
+      recipients,
+      ...counters,
+      lastSyncedAt,
+    });
+  }
+
+  return {
+    campaigns: synced,
+    updatedCampaigns,
+    totalUpdatedEvents,
+    eventsProcessed: events.length,
   };
 };
