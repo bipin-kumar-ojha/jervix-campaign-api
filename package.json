@@ -9,6 +9,7 @@
     "start": "node src/server.js",
     "db:create-indexes": "node src/scripts/createIndexes.js",
     "db:approve-existing-users": "node src/scripts/approveExistingUsers.js",
+    "db:migrate-organizations": "node src/scripts/migrateOrganizationsAndSuperAdmin.js",
     "test": "node --test test/*.test.js"
   },
   "engines": {

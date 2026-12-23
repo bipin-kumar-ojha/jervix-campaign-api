@@ -48,16 +48,18 @@ See [.env.example](./.env.example).
 - `GET /health` — Health check JSON
 
 ### Auth (`/api/v1/auth` and `/api/auth`)
-- `POST /register` — Create account with `approvalStatus: "pending"` (no token/cookie returned; notifies `ADMIN_NOTIFICATION_EMAIL`)
+- `POST /register` — Create a new `Organization` (`campaign_organizations`) and account linked by `organizationId` with `approvalStatus: "pending"` and `isSuperAdmin: false` (no token/cookie returned; notifies `ADMIN_NOTIFICATION_EMAIL`)
 - `POST /login` — Authenticate (`email`, `password`, optional `rememberMe`); returns `403` when `pending` or `rejected`
 - `POST /refresh` — Rotate access/refresh tokens (body `refreshToken` or cookie; blocked if `pending`/`rejected`)
-- `GET /me` — Current authenticated user profile (blocked if `pending`/`rejected`)
+- `GET /me` — Current authenticated user profile (includes `organizationId` and `isSuperAdmin`; blocked if `pending`/`rejected`)
 - `PUT /profile` — Update `name`, `companyName`, `defaultSenderName`, `defaultSenderEmail`
 - `POST /logout` — Revoke tokens & clear auth cookies
+- `GET /users?status=pending|approved|rejected|all` — **Superadmin only (`info@jervix.com`)**: list all registered users (never returns `password` / `sessions`) as `{ success, users, data }`
+- `PATCH /users/:id/approval` — **Superadmin only (`info@jervix.com`)**: accepts `{ approvalStatus: "approved" | "rejected" | "pending" }` (or `status` / `isApproved` boolean); emails confirmation on transition to `approved`
 
-### Admin User Approvals (`/api/v1/admin` and `/api/admin`, admin role required)
-- `GET /users?status=pending|approved|rejected|all` — List user registrations filtered by approval status
-- `PATCH /users/:id/approval` — Approve or reject a user (`{ status: "approved" | "rejected" }`); sets `approvedAt` / `approvedBy`, revokes sessions on rejection, and emails confirmation on approval
+### Admin User Approvals (`/api/v1/admin` and `/api/admin`, superadmin only)
+- `GET /users?status=pending|approved|rejected|all` — Same handler as `GET /api/v1/auth/users`
+- `PATCH /users/:id/approval` — Same handler as `PATCH /api/v1/auth/users/:id/approval`
 
 All auth endpoints support both `Authorization: Bearer <token>` and HTTP-only cookies.
 
@@ -106,4 +108,5 @@ To stay safe even if temporarily connected to the same MongoDB database as `jerv
 - `npm start` — Start production server
 - `npm run db:create-indexes` — Create MongoDB indexes (since `autoIndex: false`)
 - `npm run db:approve-existing-users` — Backfill `approvalStatus: "approved"` on legacy users created before manual approval was added
+- `npm run db:migrate-organizations` — Create `organizationId` for existing users, backfill `organizationId` across all collections, and promote `SUPER_ADMIN_EMAIL` (`info@jervix.com`) to `isSuperAdmin: true`
 - `npm test` — Run test suite (`node --test`)

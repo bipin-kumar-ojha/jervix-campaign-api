@@ -9,6 +9,13 @@ const campaignLeadSchema = new mongoose.Schema(
       index: true,
     },
 
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Organization",
+      default: null,
+      index: true,
+    },
+
     name: {
       type: String,
       trim: true,
@@ -92,6 +99,15 @@ const campaignLeadSchema = new mongoose.Schema(
 campaignLeadSchema.index({ ownerId: 1, email: 1 }, { unique: true });
 campaignLeadSchema.index({ ownerId: 1, createdAt: -1 });
 campaignLeadSchema.index({ ownerId: 1, groups: 1 });
+campaignLeadSchema.index(
+  { organizationId: 1, email: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { organizationId: { $type: "objectId" } },
+  },
+);
+campaignLeadSchema.index({ organizationId: 1, createdAt: -1 });
+campaignLeadSchema.index({ organizationId: 1, groups: 1 });
 
 export const CampaignLead = mongoose.model("CampaignLead", campaignLeadSchema);
 export default CampaignLead;

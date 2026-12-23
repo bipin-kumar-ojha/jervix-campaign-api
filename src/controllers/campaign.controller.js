@@ -35,6 +35,10 @@ import {
   createUnsubscribeToken,
   verifyUnsubscribeToken,
 } from "../utils/unsubscribe.util.js";
+import {
+  buildTenantFilter,
+  tenantCreateFields,
+} from "../utils/tenantScope.util.js";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const BATCH_SIZE = 5;
@@ -284,11 +288,11 @@ const serializeCampaign = (campaign) => ({
 /* ---------- Leads / Contacts ---------- */
 
 export const getCampaignLeads = asyncHandler(async (req, res) => {
-  const ownerId = req.user._id;
+  const tenantFilter = buildTenantFilter(req.user, "ownerId");
   const includeLegacy = isLegacyLeadsUser(req.user);
 
   const [workspaceLeads, websiteLeads, partners] = await Promise.all([
-    CampaignLead.find({ ownerId })
+    CampaignLead.find(tenantFilter)
       .select("name email businessName source groups website phone location category unsubscribed unsubscribedAt unsubscribeReason createdAt")
       .sort({ createdAt: -1 })
       .lean(),
@@ -394,6 +398,7 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
 
 export const createCampaignLead = asyncHandler(async (req, res) => {
   const ownerId = req.user._id;
+  const tenantFilter = buildTenantFilter(req.user, "ownerId");
   const name = trimString(req.body.name);
   const email = trimString(req.body.email).toLowerCase();
   const businessName = trimString(req.body.businessName);
@@ -408,13 +413,14 @@ export const createCampaignLead = asyncHandler(async (req, res) => {
     throw new ApiError(400, "Valid email is required");
   }
 
-  const existing = await CampaignLead.findOne({ ownerId, email }).lean();
+  const existing = await CampaignLead.findOne({ ...tenantFilter, email }).lean();
   if (existing) {
     throw new ApiError(409, `A contact with email "${email}" already exists.`);
   }
 
   const lead = await CampaignLead.create({
     ownerId,
+    ...tenantCreateFields(req.user),
     name,
     email,
     businessName,
@@ -465,7 +471,7 @@ export const updateCampaignLead = asyncHandler(async (req, res) => {
   }
 
   const updated = await CampaignLead.findOneAndUpdate(
-    { _id: id, ownerId: req.user._id },
+    { _id: id, ...buildTenantFilter(req.user, "ownerId") },
     { $set: updates },
     { new: true, runValidators: true },
   );
@@ -482,7 +488,7 @@ export const updateCampaignLead = asyncHandler(async (req, res) => {
 });
 
 export const getContactGroups = asyncHandler(async (req, res) => {
-  const groups = await ContactGroup.find({ ownerId: req.user._id })
+  const groups = await ContactGroup.find(buildTenantFilter(req.user, "ownerId"))
     .sort({ createdAt: -1 })
     .lean();
 
@@ -494,6 +500,7 @@ export const getContactGroups = asyncHandler(async (req, res) => {
 
 export const createContactGroup = asyncHandler(async (req, res) => {
   const ownerId = req.user._id;
+  const tenantFilter = buildTenantFilter(req.user, "ownerId");
   const name = trimString(req.body.name);
   const description = trimString(req.body.description);
 
@@ -502,13 +509,14 @@ export const createContactGroup = asyncHandler(async (req, res) => {
   }
 
   const normalizedName = name.toLowerCase();
-  const existing = await ContactGroup.findOne({ ownerId, normalizedName }).lean();
+  const existing = await ContactGroup.findOne({ ...tenantFilter, normalizedName }).lean();
   if (existing) {
     throw new ApiError(409, `Group "${name}" already exists.`);
   }
 
   const group = await ContactGroup.create({
     ownerId,
+    ...tenantCreateFields(req.user),
     name,
     normalizedName,
     description,
@@ -527,9 +535,10 @@ export const deleteContactGroup = asyncHandler(async (req, res) => {
     throw new ApiError(400, "Invalid group ID");
   }
 
+  const tenantFilter = buildTenantFilter(req.user, "ownerId");
   const group = await ContactGroup.findOneAndDelete({
     _id: id,
-    ownerId: req.user._id,
+    ...tenantFilter,
   });
 
   if (!group) {
@@ -538,7 +547,7 @@ export const deleteContactGroup = asyncHandler(async (req, res) => {
 
   const exactGroupRegex = new RegExp(`^${escapeRegex(group.name)}$`, "i");
   await CampaignLead.updateMany(
-    { ownerId: req.user._id, groups: exactGroupRegex },
+    { ...tenantFilter, groups: exactGroupRegex },
     { $pull: { groups: exactGroupRegex } },
   );
 
@@ -556,7 +565,7 @@ export const deleteCampaignLead = asyncHandler(async (req, res) => {
 
   const deleted = await CampaignLead.findOneAndDelete({
     _id: id,
-    ownerId: req.user._id,
+    ...buildTenantFilter(req.user, "ownerId"),
   });
 
   if (!deleted) {
@@ -580,6 +589,7 @@ export const unsubscribeCampaignLead = asyncHandler(async (req, res) => {
   }
 
   let scopedOwnerId = null;
+  let scopedOrganizationId = null;
 
   if (token) {
     const tokenPayload = verifyUnsubscribeToken(token);
@@ -587,10 +597,14 @@ export const unsubscribeCampaignLead = asyncHandler(async (req, res) => {
       throw new ApiError(400, "Invalid unsubscribe token");
     }
     scopedOwnerId = tokenPayload.ownerId;
+    scopedOrganizationId = tokenPayload.organizationId;
   } else if (campaignId && mongoose.Types.ObjectId.isValid(campaignId)) {
-    const campaign = await EmailCampaign.findById(campaignId).select("ownerId").lean();
+    const campaign = await EmailCampaign.findById(campaignId).select("ownerId organizationId").lean();
     if (campaign?.ownerId) {
       scopedOwnerId = String(campaign.ownerId);
+    }
+    if (campaign?.organizationId) {
+      scopedOrganizationId = String(campaign.organizationId);
     }
   }
 
@@ -601,13 +615,17 @@ export const unsubscribeCampaignLead = asyncHandler(async (req, res) => {
     unsubscribeReason: reason,
   };
 
-  if (scopedOwnerId) {
+  if (scopedOrganizationId || scopedOwnerId) {
+    const matchFilter = scopedOrganizationId
+      ? { organizationId: scopedOrganizationId, email }
+      : { ownerId: scopedOwnerId, email };
     await CampaignLead.findOneAndUpdate(
-      { ownerId: scopedOwnerId, email },
+      matchFilter,
       {
         $set: updateFields,
         $setOnInsert: {
-          ownerId: scopedOwnerId,
+          ...(scopedOwnerId ? { ownerId: scopedOwnerId } : {}),
+          ...(scopedOrganizationId ? { organizationId: scopedOrganizationId } : {}),
           email,
           name: "",
           businessName: "",
@@ -641,17 +659,19 @@ export const unsubscribeCampaignLead = asyncHandler(async (req, res) => {
 
 export const getEmailTemplates = asyncHandler(async (req, res) => {
   const ownerId = req.user._id;
-  const count = await EmailTemplate.countDocuments({ ownerId });
+  const tenantFilter = buildTenantFilter(req.user, "ownerId");
+  const count = await EmailTemplate.countDocuments(tenantFilter);
 
   if (count === 0) {
     await EmailTemplate.create({
       ...DEFAULT_PROMO_TEMPLATE,
       ownerId,
+      ...tenantCreateFields(req.user),
       createdBy: ownerId,
     });
   }
 
-  const templates = await EmailTemplate.find({ ownerId })
+  const templates = await EmailTemplate.find(tenantFilter)
     .sort({ isDefault: -1, updatedAt: -1 })
     .lean();
 
@@ -669,7 +689,7 @@ export const getEmailTemplateById = asyncHandler(async (req, res) => {
 
   const template = await EmailTemplate.findOne({
     _id: id,
-    ownerId: req.user._id,
+    ...buildTenantFilter(req.user, "ownerId"),
   }).lean();
 
   if (!template) {
@@ -693,6 +713,7 @@ export const createEmailTemplate = asyncHandler(async (req, res) => {
 
   const template = await EmailTemplate.create({
     ownerId: req.user._id,
+    ...tenantCreateFields(req.user),
     name,
     subject,
     htmlContent,
@@ -722,7 +743,7 @@ export const updateEmailTemplate = asyncHandler(async (req, res) => {
   }
 
   const template = await EmailTemplate.findOneAndUpdate(
-    { _id: id, ownerId: req.user._id },
+    { _id: id, ...buildTenantFilter(req.user, "ownerId") },
     { $set: { name, subject, htmlContent } },
     { new: true, runValidators: true },
   );
@@ -744,9 +765,10 @@ export const deleteEmailTemplate = asyncHandler(async (req, res) => {
     throw new ApiError(400, "Invalid template ID");
   }
 
+  const tenantFilter = buildTenantFilter(req.user, "ownerId");
   const template = await EmailTemplate.findOne({
     _id: id,
-    ownerId: req.user._id,
+    ...tenantFilter,
   });
 
   if (!template) {
@@ -759,7 +781,7 @@ export const deleteEmailTemplate = asyncHandler(async (req, res) => {
 
   await EmailTemplate.findOneAndDelete({
     _id: id,
-    ownerId: req.user._id,
+    ...tenantFilter,
   });
 
   res.status(200).json({
@@ -784,7 +806,12 @@ export const sendTestCampaignEmail = asyncHandler(async (req, res) => {
 
   const sampleUnsubscribeUrl = buildUnsubscribeUrl({
     email: testEmail,
-    token: createUnsubscribeToken({ email: testEmail, ownerId: req.user._id, campaignId: "test" }),
+    token: createUnsubscribeToken({
+      email: testEmail,
+      ownerId: req.user._id,
+      organizationId: req.user.organizationId || undefined,
+      campaignId: "test",
+    }),
     campaignId: "test",
   });
   const sampleContext = {
@@ -850,8 +877,9 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
     throw new ApiError(400, "At least one valid recipient email is required");
   }
 
+  const tenantFilter = buildTenantFilter(req.user, "ownerId");
   const unsubscribedLeads = await CampaignLead.find({
-    ownerId: req.user._id,
+    ...tenantFilter,
     email: { $in: validRecipients.map((recipient) => recipient.email) },
     unsubscribed: true,
   })
@@ -866,6 +894,7 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
 
   const campaign = await EmailCampaign.create({
     ownerId: req.user._id,
+    ...tenantCreateFields(req.user),
     campaignTitle,
     senderName: sender.senderName,
     senderEmail: sender.senderEmail,
@@ -911,6 +940,7 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
         const unsubscribeToken = createUnsubscribeToken({
           email: recipient.email,
           ownerId: req.user._id,
+          organizationId: req.user.organizationId || undefined,
           campaignId: campaign._id,
         });
         const unsubscribeUrl = buildUnsubscribeUrl({
@@ -1027,12 +1057,12 @@ const getBrevoDailyLimit = () => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 300;
 };
 
-const sumSentTodayFromHistory = async (ownerId, now = new Date()) => {
+const sumSentTodayFromHistory = async (tenantFilter, now = new Date()) => {
   const startOfDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
   const endOfDay = new Date(startOfDay.getTime() + 24 * 60 * 60 * 1000);
 
   const campaigns = await EmailCampaign.find({
-    ownerId,
+    ...tenantFilter,
     sentAt: { $gte: startOfDay, $lt: endOfDay },
   })
     .select("sent failed recipients")
@@ -1103,7 +1133,7 @@ export const getCampaignQuota = asyncHandler(async (req, res) => {
     }
   }
 
-  const usedToday = await sumSentTodayFromHistory(req.user._id, now);
+  const usedToday = await sumSentTodayFromHistory(buildTenantFilter(req.user, "ownerId"), now);
   const remainingToday = Math.max(0, dailyLimit - usedToday);
 
   return res.status(200).json({
@@ -1117,7 +1147,7 @@ export const getCampaignQuota = asyncHandler(async (req, res) => {
 });
 
 export const getCampaignHistory = asyncHandler(async (req, res) => {
-  let campaigns = await EmailCampaign.find({ ownerId: req.user._id })
+  let campaigns = await EmailCampaign.find(buildTenantFilter(req.user, "ownerId"))
     .sort({ createdAt: -1 })
     .lean();
 
@@ -1154,7 +1184,7 @@ export const getCampaignHistoryById = asyncHandler(async (req, res) => {
 
   let campaign = await EmailCampaign.findOne({
     _id: id,
-    ownerId: req.user._id,
+    ...buildTenantFilter(req.user, "ownerId"),
   }).lean();
 
   if (!campaign) {
@@ -1187,7 +1217,7 @@ export const syncCampaignStatus = asyncHandler(async (req, res) => {
 
   const campaign = await EmailCampaign.findOne({
     _id: id,
-    ownerId: req.user._id,
+    ...buildTenantFilter(req.user, "ownerId"),
   });
 
   if (!campaign) {
@@ -1206,7 +1236,7 @@ export const syncCampaignStatus = asyncHandler(async (req, res) => {
 });
 
 export const syncAllCampaignStatuses = asyncHandler(async (req, res) => {
-  const campaigns = await EmailCampaign.find({ ownerId: req.user._id })
+  const campaigns = await EmailCampaign.find(buildTenantFilter(req.user, "ownerId"))
     .sort({ createdAt: -1 })
     .limit(20);
 
@@ -1284,9 +1314,12 @@ export const handleBrevoWebhook = asyncHandler(async (req, res) => {
       });
     }
 
-    if (normalized.status === "Unsubscribed" && campaign.ownerId && normalized.email) {
+    if (normalized.status === "Unsubscribed" && (campaign.organizationId || campaign.ownerId) && normalized.email) {
+      const matchFilter = campaign.organizationId
+        ? { organizationId: campaign.organizationId, email: normalized.email }
+        : { ownerId: campaign.ownerId, email: normalized.email };
       await CampaignLead.findOneAndUpdate(
-        { ownerId: campaign.ownerId, email: normalized.email },
+        matchFilter,
         {
           $set: {
             unsubscribed: true,
@@ -1294,7 +1327,8 @@ export const handleBrevoWebhook = asyncHandler(async (req, res) => {
             unsubscribeReason: "Unsubscribed via Brevo",
           },
           $setOnInsert: {
-            ownerId: campaign.ownerId,
+            ...(campaign.ownerId ? { ownerId: campaign.ownerId } : {}),
+            ...(campaign.organizationId ? { organizationId: campaign.organizationId } : {}),
             email: normalized.email,
             name: "",
             businessName: "",

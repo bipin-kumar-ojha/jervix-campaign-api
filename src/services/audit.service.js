@@ -2,6 +2,7 @@ import { AuditLog } from "../models/auditLog.model.js";
 
 export const logAudit = async ({
   userId = null,
+  organizationId = null,
   action,
   resource = "",
   resourceId = null,
@@ -11,6 +12,7 @@ export const logAudit = async ({
   try {
     await AuditLog.create({
       user: userId,
+      organizationId: organizationId || req?.user?.organizationId || null,
       action,
       resource,
       resourceId,

@@ -9,6 +9,13 @@ const emailTemplateSchema = new mongoose.Schema(
       index: true,
     },
 
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Organization",
+      default: null,
+      index: true,
+    },
+
     name: {
       type: String,
       required: true,
@@ -43,6 +50,7 @@ const emailTemplateSchema = new mongoose.Schema(
 );
 
 emailTemplateSchema.index({ ownerId: 1, isDefault: -1, updatedAt: -1 });
+emailTemplateSchema.index({ organizationId: 1, isDefault: -1, updatedAt: -1 });
 
 export const EmailTemplate = mongoose.model("EmailTemplate", emailTemplateSchema);
 export default EmailTemplate;

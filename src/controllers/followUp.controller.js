@@ -6,6 +6,10 @@ import ClientFollowUp, {
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/ApiError.js";
 import { logAudit } from "../services/audit.service.js";
+import {
+  buildTenantFilter,
+  tenantCreateFields,
+} from "../utils/tenantScope.util.js";
 
 const trimString = (value) => (typeof value === "string" ? value.trim() : "");
 const getTodayISO = () => new Date().toISOString().slice(0, 10);
@@ -27,6 +31,7 @@ const serializeFollowUp = (doc) => ({
   id: String(doc._id),
   _id: doc._id,
   user: doc.user,
+  organizationId: doc.organizationId ? String(doc.organizationId) : null,
   businessName: trimString(doc.businessName),
   contactPerson: trimString(doc.contactPerson),
   channel: doc.channel || "Phone Call",
@@ -81,7 +86,7 @@ const sanitizeLogInput = (entry) => {
 };
 
 export const getFollowUps = asyncHandler(async (req, res) => {
-  const records = await ClientFollowUp.find({ user: req.user._id })
+  const records = await ClientFollowUp.find(buildTenantFilter(req.user, "user"))
     .sort({ visitDate: -1, createdAt: -1 })
     .lean();
 
@@ -117,6 +122,7 @@ export const createFollowUp = asyncHandler(async (req, res) => {
 
   const created = await ClientFollowUp.create({
     user: req.user._id,
+    ...tenantCreateFields(req.user),
     businessName,
     contactPerson,
     channel,
@@ -215,7 +221,7 @@ export const updateFollowUp = asyncHandler(async (req, res) => {
   }
 
   const updated = await ClientFollowUp.findOneAndUpdate(
-    { _id: id, user: req.user._id },
+    { _id: id, ...buildTenantFilter(req.user, "user") },
     { $set: updates },
     { new: true, runValidators: true },
   );
@@ -241,7 +247,7 @@ export const addFollowUpLog = asyncHandler(async (req, res) => {
     throw new ApiError(400, "note is required");
   }
 
-  const doc = await ClientFollowUp.findOne({ _id: id, user: req.user._id });
+  const doc = await ClientFollowUp.findOne({ _id: id, ...buildTenantFilter(req.user, "user") });
   if (!doc) {
     throw new ApiError(404, "Follow-up record not found");
   }
@@ -301,7 +307,7 @@ export const deleteFollowUp = asyncHandler(async (req, res) => {
 
   const deleted = await ClientFollowUp.findOneAndDelete({
     _id: id,
-    user: req.user._id,
+    ...buildTenantFilter(req.user, "user"),
   });
 
   if (!deleted) {

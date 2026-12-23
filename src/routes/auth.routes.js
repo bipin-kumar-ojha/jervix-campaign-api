@@ -8,9 +8,17 @@ import {
   register,
   updateProfile,
 } from "../controllers/auth.controller.js";
-import { authMiddleware } from "../middlewares/auth.middleware.js";
+import { authMiddleware, requireSuperAdmin } from "../middlewares/auth.middleware.js";
 import { loginRateLimiter, registerRateLimiter } from "../middlewares/rateLimit.middleware.js";
 import { validateRequest } from "../middlewares/validateRequest.js";
+import {
+  listAdminUsers,
+  updateUserApproval,
+} from "../controllers/admin.controller.js";
+import {
+  listUsersValidation,
+  updateApprovalValidation,
+} from "./admin.routes.js";
 
 const router = express.Router();
 
@@ -102,5 +110,23 @@ router.put(
 );
 
 router.post("/logout", authMiddleware, logout);
+
+router.get(
+  "/users",
+  authMiddleware,
+  requireSuperAdmin,
+  listUsersValidation,
+  validateRequest,
+  listAdminUsers,
+);
+
+router.patch(
+  "/users/:id/approval",
+  authMiddleware,
+  requireSuperAdmin,
+  updateApprovalValidation,
+  validateRequest,
+  updateUserApproval,
+);
 
 export default router;

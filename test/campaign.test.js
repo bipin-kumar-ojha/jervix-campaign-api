@@ -757,6 +757,7 @@ test("POST /api/v1/campaigns/unsubscribe works publicly with token, campaignId, 
     assert.deepEqual(verifyUnsubscribeToken(validToken), {
       email: "alice@acme.com",
       ownerId: sampleUser._id,
+      organizationId: null,
       campaignId: "665200000000000000000201",
     });
 

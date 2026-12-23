@@ -9,6 +9,13 @@ const auditLogSchema = new mongoose.Schema(
       index: true,
     },
 
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Organization",
+      default: null,
+      index: true,
+    },
+
     action: {
       type: String,
       required: true,
@@ -47,6 +54,7 @@ const auditLogSchema = new mongoose.Schema(
 
 auditLogSchema.index({ createdAt: -1 });
 auditLogSchema.index({ user: 1, createdAt: -1 });
+auditLogSchema.index({ organizationId: 1, createdAt: -1 });
 
 export const AuditLog = mongoose.model("AuditLog", auditLogSchema);
 export default AuditLog;

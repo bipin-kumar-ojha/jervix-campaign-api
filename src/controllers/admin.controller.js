@@ -13,7 +13,9 @@ const formatAdminUser = (user) => ({
   name: user.name,
   email: user.email,
   companyName: user.companyName,
+  organizationId: user.organizationId ? String(user.organizationId) : null,
   role: user.role || "owner",
+  isSuperAdmin: Boolean(user.isSuperAdmin),
   approvalStatus: getEffectiveApprovalStatus(user),
   approvedAt: user.approvedAt || null,
   approvedBy: user.approvedBy ? String(user.approvedBy) : null,
@@ -22,6 +24,23 @@ const formatAdminUser = (user) => ({
   createdAt: user.createdAt || null,
   updatedAt: user.updatedAt || null,
 });
+
+const resolveTargetApprovalStatus = (body = {}) => {
+  const raw = body.approvalStatus ?? body.status;
+  if (typeof raw === "string" && raw.trim()) {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === "approved" || normalized === "rejected" || normalized === "pending") {
+      return normalized;
+    }
+    return null;
+  }
+
+  if (typeof body.isApproved === "boolean") {
+    return body.isApproved ? "approved" : "rejected";
+  }
+
+  return null;
+};
 
 export const listAdminUsers = asyncHandler(async (req, res) => {
   const rawStatus = typeof req.query.status === "string"
@@ -44,15 +63,18 @@ export const listAdminUsers = asyncHandler(async (req, res) => {
 
   const users = await User.find(filter)
     .select(
-      "name email companyName role approvalStatus approvedAt approvedBy " +
-      "isActive lastLoginAt createdAt updatedAt",
+      "name email companyName organizationId role isSuperAdmin approvalStatus " +
+      "approvedAt approvedBy isActive lastLoginAt createdAt updatedAt",
     )
     .sort({ createdAt: -1 })
     .lean();
 
+  const serialized = users.map(formatAdminUser);
+
   res.status(200).json({
     success: true,
-    data: users.map(formatAdminUser),
+    users: serialized,
+    data: serialized,
   });
 });
 
@@ -62,17 +84,24 @@ export const updateUserApproval = asyncHandler(async (req, res) => {
     throw new ApiError(400, "Invalid user ID");
   }
 
-  const nextStatus = String(req.body.status || "").trim().toLowerCase();
-  if (nextStatus !== "approved" && nextStatus !== "rejected") {
-    throw new ApiError(400, "status must be 'approved' or 'rejected'");
+  const nextStatus = resolveTargetApprovalStatus(req.body);
+  if (!nextStatus) {
+    throw new ApiError(
+      400,
+      "approvalStatus must be 'approved', 'rejected', or 'pending' (or provide isApproved boolean)",
+    );
   }
 
   const existing = await User.findOne({ _id: id, isDeleted: false })
-    .select("name email companyName approvalStatus")
+    .select("name email companyName isSuperAdmin approvalStatus organizationId")
     .lean();
 
   if (!existing) {
     throw new ApiError(404, "User not found");
+  }
+
+  if (existing.isSuperAdmin && nextStatus !== "approved") {
+    throw new ApiError(400, "The superadmin account cannot be set to pending or rejected");
   }
 
   const previousStatus = getEffectiveApprovalStatus(existing);
@@ -86,7 +115,7 @@ export const updateUserApproval = asyncHandler(async (req, res) => {
       }
     : {
         $set: {
-          approvalStatus: "rejected",
+          approvalStatus: nextStatus,
           approvedAt: null,
           approvedBy: req.user._id,
           sessions: [],
@@ -102,8 +131,8 @@ export const updateUserApproval = asyncHandler(async (req, res) => {
     { new: true },
   )
     .select(
-      "name email companyName role approvalStatus approvedAt approvedBy " +
-      "isActive lastLoginAt createdAt updatedAt",
+      "name email companyName organizationId role isSuperAdmin approvalStatus " +
+      "approvedAt approvedBy isActive lastLoginAt createdAt updatedAt",
     )
     .lean();
 
@@ -122,7 +151,13 @@ export const updateUserApproval = asyncHandler(async (req, res) => {
 
   await logAudit({
     userId: req.user._id,
-    action: nextStatus === "approved" ? "USER_APPROVED" : "USER_REJECTED",
+    organizationId: req.user.organizationId || null,
+    action:
+      nextStatus === "approved"
+        ? "USER_APPROVED"
+        : nextStatus === "rejected"
+          ? "USER_REJECTED"
+          : "USER_SET_PENDING",
     resource: "User",
     resourceId: updated._id,
     metadata: {
@@ -133,11 +168,17 @@ export const updateUserApproval = asyncHandler(async (req, res) => {
     req,
   });
 
+  const serialized = formatAdminUser(updated);
+
   res.status(200).json({
     success: true,
-    message: nextStatus === "approved"
-      ? "User approved successfully."
-      : "User registration rejected.",
-    data: formatAdminUser(updated),
+    message:
+      nextStatus === "approved"
+        ? "User approved successfully."
+        : nextStatus === "rejected"
+          ? "User registration rejected."
+          : "User status updated to pending.",
+    user: serialized,
+    data: serialized,
   });
 });

@@ -63,7 +63,10 @@ export const authMiddleware = async (req, res, next) => {
       isDeleted: false,
       isActive: true,
     })
-      .select("name email companyName role approvalStatus approvedAt defaultSenderName defaultSenderEmail tokenVersion createdAt")
+      .select(
+        "name email companyName role organizationId isSuperAdmin approvalStatus " +
+        "approvedAt defaultSenderName defaultSenderEmail tokenVersion createdAt",
+      )
       .lean();
 
     if (!user) {
@@ -89,6 +92,8 @@ export const authMiddleware = async (req, res, next) => {
       email: user.email,
       companyName: user.companyName,
       role: user.role,
+      organizationId: user.organizationId || null,
+      isSuperAdmin: Boolean(user.isSuperAdmin),
       approvalStatus,
       approvedAt: user.approvedAt || null,
       defaultSenderName: user.defaultSenderName || user.companyName,
@@ -110,8 +115,16 @@ export const authMiddleware = async (req, res, next) => {
 };
 
 export const requireAdmin = (req, res, next) => {
-  if (req.user?.role !== "admin") {
+  if (req.user?.role !== "admin" && !req.user?.isSuperAdmin) {
     return next(new ApiError(403, "Forbidden: admin access required"));
+  }
+  return next();
+};
+
+export const requireSuperAdmin = (req, res, next) => {
+  const email = String(req.user?.email || "").trim().toLowerCase();
+  if (req.user?.isSuperAdmin !== true || email !== env.superAdminEmail) {
+    return next(new ApiError(403, "Forbidden: superadmin access required"));
   }
   return next();
 };

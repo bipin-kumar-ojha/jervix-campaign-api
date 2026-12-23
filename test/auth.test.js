@@ -18,6 +18,7 @@ process.env.MAIL_FROM ||= "Jervix <info@jervix.com>";
 const { default: app } = await import("../src/app.js");
 const { env } = await import("../src/config/env.js");
 const { User, APPROVAL_STATUSES } = await import("../src/models/user.model.js");
+const { Organization } = await import("../src/models/organization.model.js");
 const { AuditLog } = await import("../src/models/auditLog.model.js");
 const { APPROVAL_MESSAGES } = await import("../src/utils/approval.util.js");
 
@@ -97,7 +98,7 @@ const signRefreshToken = (userId, rememberMe = true) =>
     },
   );
 
-test("User schema defines approvalStatus enum defaulting to pending plus approvedAt/approvedBy", () => {
+test("User schema defines approvalStatus enum, organizationId, and unique partial isSuperAdmin index", () => {
   assert.deepEqual(APPROVAL_STATUSES, ["pending", "approved", "rejected"]);
   const user = new User({
     name: "Rohan",
@@ -108,18 +109,33 @@ test("User schema defines approvalStatus enum defaulting to pending plus approve
   assert.equal(user.approvalStatus, "pending");
   assert.equal(user.approvedAt, null);
   assert.equal(user.approvedBy, null);
+  assert.equal(user.organizationId, null);
+  assert.equal(user.isSuperAdmin, false);
+
+  const superIdx = User.schema.indexes().find(([keys]) => keys.isSuperAdmin === 1);
+  assert.ok(superIdx);
+  assert.equal(superIdx[1]?.unique, true);
+  assert.deepEqual(superIdx[1]?.partialFilterExpression, { isSuperAdmin: true });
 });
 
-test("POST /api/v1/auth/register saves pending user, returns NO tokens/cookies, and notifies admin", async () => {
+test("POST /api/v1/auth/register creates organization, saves pending user, returns NO tokens/cookies, and notifies admin", async () => {
   const originals = {
     findOne: User.findOne,
     create: User.create,
+    orgCreate: Organization.create,
+    orgUpdateOne: Organization.updateOne,
     fetch: globalThis.fetch,
   };
 
+  let createdOrg = null;
   let createdData = null;
   const emailRequests = [];
 
+  Organization.create = async (payload) => {
+    createdOrg = { _id: "665200000000000000002001", ...payload };
+    return createdOrg;
+  };
+  Organization.updateOne = async () => ({ acknowledged: true });
   User.findOne = () => ({
     async lean() {
       return null;
@@ -151,6 +167,7 @@ test("POST /api/v1/auth/register saves pending user, returns NO tokens/cookies, 
         companyName: "FinScale Labs",
         email: "ROHAN@FINSCALELABS.IN",
         password: "securepassword123",
+        isSuperAdmin: true, // must be ignored
       },
     });
 
@@ -167,15 +184,22 @@ test("POST /api/v1/auth/register saves pending user, returns NO tokens/cookies, 
       name: "Rohan Verma",
       email: "rohan@finscalelabs.in",
       companyName: "FinScale Labs",
+      organizationId: "665200000000000000002001",
+      isSuperAdmin: false,
       approvalStatus: "pending",
     });
+    assert.equal(createdOrg.name, "FinScale Labs");
     assert.equal(createdData.email, "rohan@finscalelabs.in");
+    assert.equal(createdData.organizationId, "665200000000000000002001");
+    assert.equal(createdData.isSuperAdmin, false);
     assert.equal(createdData.approvalStatus, "pending");
     assert.equal(emailRequests.length, 1);
     assert.equal(emailRequests[0].body.to[0].email, env.adminNotificationEmail);
   } finally {
     User.findOne = originals.findOne;
     User.create = originals.create;
+    Organization.create = originals.orgCreate;
+    Organization.updateOne = originals.orgUpdateOne;
     globalThis.fetch = originals.fetch;
   }
 });

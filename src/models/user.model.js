@@ -70,6 +70,18 @@ const userSchema = new mongoose.Schema(
       default: "owner",
     },
 
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Organization",
+      default: null,
+      index: true,
+    },
+
+    isSuperAdmin: {
+      type: Boolean,
+      default: false,
+    },
+
     approvalStatus: {
       type: String,
       enum: APPROVAL_STATUSES,
@@ -181,6 +193,13 @@ userSchema.set("toJSON", {
 
 userSchema.index({ isActive: 1, isDeleted: 1, createdAt: -1 });
 userSchema.index({ approvalStatus: 1, createdAt: -1 });
+userSchema.index(
+  { isSuperAdmin: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { isSuperAdmin: true },
+  },
+);
 
 export const User = mongoose.model("User", userSchema);
 export default User;

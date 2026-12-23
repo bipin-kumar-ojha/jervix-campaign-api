@@ -9,6 +9,13 @@ const contactGroupSchema = new mongoose.Schema(
       index: true,
     },
 
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Organization",
+      default: null,
+      index: true,
+    },
+
     name: {
       type: String,
       required: true,
@@ -46,6 +53,14 @@ contactGroupSchema.pre("validate", function () {
 
 contactGroupSchema.index({ ownerId: 1, normalizedName: 1 }, { unique: true });
 contactGroupSchema.index({ ownerId: 1, createdAt: -1 });
+contactGroupSchema.index(
+  { organizationId: 1, normalizedName: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { organizationId: { $type: "objectId" } },
+  },
+);
+contactGroupSchema.index({ organizationId: 1, createdAt: -1 });
 
 export const ContactGroup = mongoose.model("ContactGroup", contactGroupSchema);
 export default ContactGroup;

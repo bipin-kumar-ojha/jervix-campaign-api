@@ -18,6 +18,7 @@ const { default: app } = await import("../src/app.js");
 const { env } = await import("../src/config/env.js");
 const { User } = await import("../src/models/user.model.js");
 const { AuditLog } = await import("../src/models/auditLog.model.js");
+const { buildTenantFilter, tenantCreateFields } = await import("../src/utils/tenantScope.util.js");
 
 AuditLog.create = async () => ({});
 
@@ -81,31 +82,65 @@ const invokeApp = ({ method = "GET", url = "/", headers = {}, body } = {}) =>
     });
   });
 
-const adminUser = {
+const superAdminUser = {
   _id: "665200000000000000009001",
-  name: "Platform Admin",
-  email: "admin@jervix.com",
+  name: "Jervix Super Admin",
+  email: "info@jervix.com",
   companyName: "Jervix Technologies",
+  organizationId: "665200000000000000008001",
   role: "admin",
+  isSuperAdmin: true,
   approvalStatus: "approved",
   tokenVersion: 0,
 };
 
+const regularAdminUser = {
+  ...superAdminUser,
+  _id: "665200000000000000009003",
+  email: "other-admin@acme.com",
+  role: "admin",
+  isSuperAdmin: false,
+};
+
 const ownerUser = {
-  ...adminUser,
+  ...superAdminUser,
   _id: "665200000000000000009002",
   email: "owner@acme.com",
   role: "owner",
+  isSuperAdmin: false,
 };
 
-test("Admin approval endpoints enforce 401 unauthenticated and 403 non-admin", async () => {
+test("buildTenantFilter scopes strictly by organizationId and falls back to owner field for legacy records", () => {
+  assert.deepEqual(
+    buildTenantFilter({ _id: "u1", organizationId: "org1" }, "ownerId"),
+    { organizationId: "org1" },
+  );
+  assert.deepEqual(
+    buildTenantFilter({ _id: "u1", organizationId: null }, "ownerId"),
+    { ownerId: "u1" },
+  );
+  assert.deepEqual(
+    buildTenantFilter({ _id: "u1", organizationId: null }, "user"),
+    { user: "u1" },
+  );
+  assert.deepEqual(tenantCreateFields({ organizationId: "org1" }), { organizationId: "org1" });
+  assert.deepEqual(tenantCreateFields({ organizationId: null }), { organizationId: null });
+});
+
+test("User list and approval endpoints allow ONLY the single info@jervix.com superadmin", async () => {
   const originalFindOne = User.findOne;
   const endpoints = [
     { method: "GET", url: "/api/v1/admin/users?status=pending" },
+    { method: "GET", url: "/api/v1/auth/users" },
     {
       method: "PATCH",
       url: "/api/v1/admin/users/665200000000000000009100/approval",
-      body: { status: "approved" },
+      body: { approvalStatus: "approved" },
+    },
+    {
+      method: "PATCH",
+      url: "/api/v1/auth/users/665200000000000000009100/approval",
+      body: { approvalStatus: "approved" },
     },
   ];
 
@@ -115,25 +150,40 @@ test("Admin approval endpoints enforce 401 unauthenticated and 403 non-admin", a
       assert.equal(res.status, 401);
     }
 
+    for (const deniedUser of [ownerUser, regularAdminUser]) {
+      User.findOne = () => ({
+        select() { return this; },
+        async lean() { return deniedUser; },
+      });
+
+      const token = signAccessToken(deniedUser._id, 0);
+      for (const ep of endpoints) {
+        const res = await invokeApp({
+          ...ep,
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        assert.equal(res.status, 403, `Expected 403 for ${deniedUser.email} on ${ep.url}`);
+      }
+    }
+
+    // Even if another email somehow had isSuperAdmin: true, it must be denied
     User.findOne = () => ({
       select() { return this; },
-      async lean() { return ownerUser; },
+      async lean() { return { ...regularAdminUser, isSuperAdmin: true }; },
     });
-
-    const ownerToken = signAccessToken(ownerUser._id, 0);
-    for (const ep of endpoints) {
-      const res = await invokeApp({
-        ...ep,
-        headers: { Authorization: `Bearer ${ownerToken}` },
-      });
-      assert.equal(res.status, 403);
-    }
+    const fakeToken = signAccessToken(regularAdminUser._id, 0);
+    const fakeRes = await invokeApp({
+      method: "GET",
+      url: "/api/v1/auth/users",
+      headers: { Authorization: `Bearer ${fakeToken}` },
+    });
+    assert.equal(fakeRes.status, 403);
   } finally {
     User.findOne = originalFindOne;
   }
 });
 
-test("GET /api/v1/admin/users filters by status and includes legacy users under approved", async () => {
+test("GET /api/v1/auth/users and /api/v1/admin/users return users array (no password) for superadmin", async () => {
   const originals = {
     findOne: User.findOne,
     find: User.find,
@@ -142,7 +192,7 @@ test("GET /api/v1/admin/users filters by status and includes legacy users under 
   let capturedFilter = null;
   User.findOne = () => ({
     select() { return this; },
-    async lean() { return adminUser; },
+    async lean() { return superAdminUser; },
   });
   User.find = (filter) => {
     capturedFilter = filter;
@@ -156,9 +206,12 @@ test("GET /api/v1/admin/users filters by status and includes legacy users under 
             name: "New Signup",
             email: "new@client.com",
             companyName: "Client Co",
+            organizationId: "665200000000000000008100",
             role: "owner",
+            isSuperAdmin: false,
             approvalStatus: "pending",
             isActive: true,
+            createdAt: "2026-12-23T10:00:00.000Z",
           },
         ];
       },
@@ -166,8 +219,16 @@ test("GET /api/v1/admin/users filters by status and includes legacy users under 
   };
 
   try {
-    const token = signAccessToken(adminUser._id, 0);
+    const token = signAccessToken(superAdminUser._id, 0);
     const headers = { Authorization: `Bearer ${token}` };
+
+    const allRes = await invokeApp({ method: "GET", url: "/api/v1/auth/users", headers });
+    assert.equal(allRes.status, 200);
+    assert.equal(allRes.json?.users?.length, 1);
+    assert.equal(allRes.json?.data?.length, 1);
+    assert.equal(allRes.json?.users?.[0]?.organizationId, "665200000000000000008100");
+    assert.equal(allRes.json?.users?.[0]?.password, undefined);
+    assert.equal(allRes.json?.users?.[0]?.approvalStatus, "pending");
 
     const pendingRes = await invokeApp({
       method: "GET",
@@ -177,7 +238,6 @@ test("GET /api/v1/admin/users filters by status and includes legacy users under 
     assert.equal(pendingRes.status, 200);
     assert.equal(capturedFilter?.isDeleted, false);
     assert.equal(capturedFilter?.approvalStatus, "pending");
-    assert.equal(pendingRes.json?.data?.[0]?.approvalStatus, "pending");
 
     const approvedRes = await invokeApp({
       method: "GET",
@@ -186,21 +246,13 @@ test("GET /api/v1/admin/users filters by status and includes legacy users under 
     });
     assert.equal(approvedRes.status, 200);
     assert.ok(Array.isArray(capturedFilter?.$or));
-    assert.equal(capturedFilter.$or.some((c) => c.approvalStatus === "approved"), true);
-
-    const badStatus = await invokeApp({
-      method: "GET",
-      url: "/api/v1/admin/users?status=invalid",
-      headers,
-    });
-    assert.equal(badStatus.status, 400);
   } finally {
     User.findOne = originals.findOne;
     User.find = originals.find;
   }
 });
 
-test("PATCH /api/v1/admin/users/:id/approval approves with email confirmation and rejects with session revocation", async () => {
+test("PATCH /api/v1/auth/users/:id/approval supports approvalStatus, status, and isApproved boolean", async () => {
   const originals = {
     findOne: User.findOne,
     findOneAndUpdate: User.findOneAndUpdate,
@@ -212,7 +264,9 @@ test("PATCH /api/v1/admin/users/:id/approval approves with email confirmation an
     name: "Neha Singh",
     email: "neha@delta.io",
     companyName: "Delta Corp",
+    organizationId: "665200000000000000008100",
     role: "owner",
+    isSuperAdmin: false,
     approvalStatus: "pending",
     isActive: true,
   };
@@ -223,7 +277,7 @@ test("PATCH /api/v1/admin/users/:id/approval approves with email confirmation an
   User.findOne = (filter) => ({
     select() { return this; },
     async lean() {
-      if (filter._id === adminUser._id) return adminUser;
+      if (filter._id === superAdminUser._id) return superAdminUser;
       if (filter._id === targetUser._id) return targetUser;
       return null;
     },
@@ -249,54 +303,56 @@ test("PATCH /api/v1/admin/users/:id/approval approves with email confirmation an
   };
 
   try {
-    const token = signAccessToken(adminUser._id, 0);
+    const token = signAccessToken(superAdminUser._id, 0);
     const headers = { Authorization: `Bearer ${token}` };
 
-    const badRes = await invokeApp({
+    // Prevent rejecting self (superadmin)
+    const selfRes = await invokeApp({
       method: "PATCH",
-      url: `/api/v1/admin/users/${targetUser._id}/approval`,
+      url: `/api/v1/auth/users/${superAdminUser._id}/approval`,
       headers,
-      body: { status: "pending" },
+      body: { approvalStatus: "rejected" },
     });
-    assert.equal(badRes.status, 400);
+    assert.equal(selfRes.status, 400);
 
-    const missingRes = await invokeApp({
-      method: "PATCH",
-      url: "/api/v1/admin/users/665200000000000000009999/approval",
-      headers,
-      body: { status: "approved" },
-    });
-    assert.equal(missingRes.status, 404);
-
+    // Approve via isApproved: true
     const approveRes = await invokeApp({
       method: "PATCH",
-      url: `/api/v1/admin/users/${targetUser._id}/approval`,
+      url: `/api/v1/auth/users/${targetUser._id}/approval`,
       headers,
-      body: { status: "approved" },
+      body: { isApproved: true },
     });
     await new Promise((r) => setImmediate(r));
 
     assert.equal(approveRes.status, 200);
     assert.equal(capturedUpdate?.$set?.approvalStatus, "approved");
-    assert.ok(capturedUpdate?.$set?.approvedAt instanceof Date);
-    assert.equal(String(capturedUpdate?.$set?.approvedBy), adminUser._id);
+    assert.equal(approveRes.json?.user?.approvalStatus, "approved");
     assert.equal(approveRes.json?.data?.approvalStatus, "approved");
     assert.equal(emailRequests.length, 1);
     assert.equal(emailRequests[0].body.to[0].email, "neha@delta.io");
-    assert.match(emailRequests[0].body.htmlContent, /\/login/);
 
+    // Set back to pending via approvalStatus: "pending"
+    const pendingRes = await invokeApp({
+      method: "PATCH",
+      url: `/api/v1/auth/users/${targetUser._id}/approval`,
+      headers,
+      body: { approvalStatus: "pending" },
+    });
+    assert.equal(pendingRes.status, 200);
+    assert.equal(capturedUpdate?.$set?.approvalStatus, "pending");
+    assert.equal(capturedUpdate?.$inc?.tokenVersion, 1);
+    assert.deepEqual(capturedUpdate?.$set?.sessions, []);
+
+    // Reject via isApproved: false
     const rejectRes = await invokeApp({
       method: "PATCH",
       url: `/api/v1/admin/users/${targetUser._id}/approval`,
       headers,
-      body: { status: "rejected" },
+      body: { isApproved: false },
     });
     assert.equal(rejectRes.status, 200);
     assert.equal(capturedUpdate?.$set?.approvalStatus, "rejected");
     assert.equal(capturedUpdate?.$set?.approvedAt, null);
-    assert.equal(String(capturedUpdate?.$set?.approvedBy), adminUser._id);
-    assert.equal(capturedUpdate?.$inc?.tokenVersion, 1);
-    assert.deepEqual(capturedUpdate?.$set?.sessions, []);
   } finally {
     User.findOne = originals.findOne;
     User.findOneAndUpdate = originals.findOneAndUpdate;

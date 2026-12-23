@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import { User } from "../models/user.model.js";
+import { Organization } from "../models/organization.model.js";
 import { env } from "../config/env.js";
 import { ApiError } from "../utils/ApiError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
@@ -22,7 +23,9 @@ const formatPublicUser = (user) => ({
   name: user.name,
   email: user.email,
   companyName: user.companyName,
+  organizationId: user.organizationId ? String(user.organizationId) : null,
   role: user.role || "owner",
+  isSuperAdmin: Boolean(user.isSuperAdmin),
   approvalStatus: getEffectiveApprovalStatus(user),
   approvedAt: user.approvedAt || null,
   defaultSenderName: user.defaultSenderName || user.companyName || user.name,
@@ -109,19 +112,37 @@ export const register = asyncHandler(async (req, res) => {
     throw new ApiError(409, "An account with this email already exists");
   }
 
-  const user = await User.create({
-    name,
-    companyName,
-    email: normalizedEmail,
-    password,
-    role: "owner",
-    approvalStatus: "pending",
-    approvedAt: null,
-    approvedBy: null,
-    defaultSenderName: companyName,
-    defaultSenderEmail: normalizedEmail,
+  const organization = await Organization.create({
+    name: companyName,
     isActive: true,
   });
+
+  let user;
+  try {
+    user = await User.create({
+      name,
+      companyName,
+      email: normalizedEmail,
+      password,
+      role: "owner",
+      organizationId: organization._id,
+      isSuperAdmin: false,
+      approvalStatus: "pending",
+      approvedAt: null,
+      approvedBy: null,
+      defaultSenderName: companyName,
+      defaultSenderEmail: normalizedEmail,
+      isActive: true,
+    });
+  } catch (createError) {
+    await Organization.findByIdAndDelete(organization._id).catch(() => null);
+    throw createError;
+  }
+
+  await Organization.updateOne(
+    { _id: organization._id },
+    { $set: { ownerId: user._id } },
+  ).catch(() => null);
 
   if (env.adminNotificationEmail) {
     sendEmail({
@@ -140,12 +161,14 @@ export const register = asyncHandler(async (req, res) => {
 
   await logAudit({
     userId: user._id,
+    organizationId: organization._id,
     action: "USER_REGISTERED",
     resource: "Auth",
     resourceId: user._id,
     metadata: {
       email: user.email,
       companyName: user.companyName,
+      organizationId: String(organization._id),
       approvalStatus: "pending",
     },
     req,
@@ -158,6 +181,8 @@ export const register = asyncHandler(async (req, res) => {
       name: user.name,
       email: user.email,
       companyName: user.companyName,
+      organizationId: String(organization._id),
+      isSuperAdmin: false,
       approvalStatus: "pending",
     },
   });
@@ -173,7 +198,7 @@ export const login = asyncHandler(async (req, res) => {
     isActive: true,
     isDeleted: false,
   }).select(
-    "+password name email companyName role approvalStatus approvedAt approvedBy " +
+    "+password name email companyName role organizationId isSuperAdmin approvalStatus approvedAt approvedBy " +
     "defaultSenderName defaultSenderEmail tokenVersion loginAttempts lockUntil createdAt",
   );
 
@@ -279,7 +304,7 @@ export const me = asyncHandler(async (req, res) => {
     isActive: true,
     isDeleted: false,
   })
-    .select("name email companyName role approvalStatus approvedAt defaultSenderName defaultSenderEmail createdAt")
+    .select("name email companyName role organizationId isSuperAdmin approvalStatus approvedAt defaultSenderName defaultSenderEmail createdAt")
     .lean();
 
   if (!user) {
@@ -325,7 +350,7 @@ export const updateProfile = asyncHandler(async (req, res) => {
     { $set: updates },
     { new: true, runValidators: true },
   )
-    .select("name email companyName role defaultSenderName defaultSenderEmail createdAt")
+    .select("name email companyName role organizationId isSuperAdmin approvalStatus approvedAt defaultSenderName defaultSenderEmail createdAt")
     .lean();
 
   if (!user) {

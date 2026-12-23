@@ -64,6 +64,13 @@ const clientFollowUpSchema = new mongoose.Schema(
       index: true,
     },
 
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Organization",
+      default: null,
+      index: true,
+    },
+
     businessName: {
       type: String,
       required: true,
@@ -200,6 +207,8 @@ const clientFollowUpSchema = new mongoose.Schema(
 
 clientFollowUpSchema.index({ user: 1, visitDate: -1 });
 clientFollowUpSchema.index({ user: 1, followUpDate: 1 });
+clientFollowUpSchema.index({ organizationId: 1, visitDate: -1 });
+clientFollowUpSchema.index({ organizationId: 1, followUpDate: 1 });
 
 export const ClientFollowUp = mongoose.model("ClientFollowUp", clientFollowUpSchema);
 export default ClientFollowUp;

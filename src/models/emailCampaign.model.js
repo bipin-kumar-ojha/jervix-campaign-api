@@ -87,6 +87,13 @@ const emailCampaignSchema = new mongoose.Schema(
       index: true,
     },
 
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Organization",
+      default: null,
+      index: true,
+    },
+
     campaignTitle: {
       type: String,
       required: true,
@@ -210,6 +217,7 @@ const emailCampaignSchema = new mongoose.Schema(
 );
 
 emailCampaignSchema.index({ ownerId: 1, createdAt: -1 });
+emailCampaignSchema.index({ organizationId: 1, createdAt: -1 });
 emailCampaignSchema.index({ createdAt: -1 });
 emailCampaignSchema.index({ "recipients.messageId": 1 }, { sparse: true });
 

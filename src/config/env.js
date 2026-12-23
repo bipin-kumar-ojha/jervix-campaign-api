@@ -73,9 +73,13 @@ export const env = {
     .toLowerCase(),
   adminNotificationEmail: (
     process.env.ADMIN_NOTIFICATION_EMAIL
+    || process.env.SUPER_ADMIN_EMAIL
     || process.env.LEGACY_LEADS_ADMIN_EMAIL
-    || "admin@jervix.com"
+    || "info@jervix.com"
   )
+    .trim()
+    .toLowerCase(),
+  superAdminEmail: (process.env.SUPER_ADMIN_EMAIL || "info@jervix.com")
     .trim()
     .toLowerCase(),
 

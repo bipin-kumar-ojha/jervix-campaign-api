@@ -7,10 +7,11 @@ const signPayload = (encodedPayload) =>
     .update(encodedPayload)
     .digest("base64url");
 
-export const createUnsubscribeToken = ({ email, ownerId, campaignId } = {}) => {
+export const createUnsubscribeToken = ({ email, ownerId, organizationId, campaignId } = {}) => {
   const payload = {
     email: String(email || "").trim().toLowerCase(),
     ...(ownerId ? { ownerId: String(ownerId) } : {}),
+    ...(organizationId ? { organizationId: String(organizationId) } : {}),
     ...(campaignId ? { campaignId: String(campaignId) } : {}),
   };
 
@@ -43,6 +44,7 @@ export const verifyUnsubscribeToken = (token) => {
     return {
       email: parsed.email.trim().toLowerCase(),
       ownerId: parsed.ownerId ? String(parsed.ownerId) : null,
+      organizationId: parsed.organizationId ? String(parsed.organizationId) : null,
       campaignId: parsed.campaignId ? String(parsed.campaignId) : null,
     };
   } catch {
