@@ -5,6 +5,8 @@ dotenv.config({ quiet: true });
 
 const BREVO_API_URL = "https://api.brevo.com/v3/smtp/email";
 const BREVO_EVENTS_API_URL = "https://api.brevo.com/v3/smtp/statistics/events";
+const BREVO_ACCOUNT_API_URL = "https://api.brevo.com/v3/account";
+const BREVO_REPORTS_API_URL = "https://api.brevo.com/v3/smtp/statistics/reports";
 let smtpTransporter;
 
 const getBrevoApiKey = () => process.env.BREVO_API_KEY?.trim();
@@ -290,4 +292,82 @@ export const fetchBrevoEvents = async ({
   }
 
   return Array.isArray(responseData?.events) ? responseData.events : [];
+};
+
+export const fetchBrevoAccount = async () => {
+  const apiKey = getBrevoApiKey();
+  if (!apiKey) {
+    const error = new Error("BREVO_API_KEY is not configured");
+    error.statusCode = 500;
+    throw error;
+  }
+
+  const response = await fetch(BREVO_ACCOUNT_API_URL, {
+    method: "GET",
+    headers: {
+      accept: "application/json",
+      "api-key": apiKey,
+    },
+    signal: AbortSignal.timeout(10000),
+  });
+
+  const responseText = await response.text();
+  let responseData = null;
+  try {
+    responseData = responseText ? JSON.parse(responseText) : null;
+  } catch {
+    responseData = null;
+  }
+
+  if (!response.ok) {
+    const error = new Error(
+      responseData?.message || responseData?.code || `Brevo account API error (${response.status})`,
+    );
+    error.statusCode = response.status;
+    error.response = { status: response.status, body: responseData || responseText };
+    throw error;
+  }
+
+  return responseData;
+};
+
+export const fetchBrevoDailyReport = async (dateIso) => {
+  const apiKey = getBrevoApiKey();
+  if (!apiKey) {
+    const error = new Error("BREVO_API_KEY is not configured");
+    error.statusCode = 500;
+    throw error;
+  }
+
+  const day = dateIso || new Date().toISOString().slice(0, 10);
+  const params = new URLSearchParams({ startDate: day, endDate: day });
+
+  const response = await fetch(`${BREVO_REPORTS_API_URL}?${params.toString()}`, {
+    method: "GET",
+    headers: {
+      accept: "application/json",
+      "api-key": apiKey,
+    },
+    signal: AbortSignal.timeout(10000),
+  });
+
+  const responseText = await response.text();
+  let responseData = null;
+  try {
+    responseData = responseText ? JSON.parse(responseText) : null;
+  } catch {
+    responseData = null;
+  }
+
+  if (!response.ok) {
+    const error = new Error(
+      responseData?.message || responseData?.code || `Brevo reports API error (${response.status})`,
+    );
+    error.statusCode = response.status;
+    error.response = { status: response.status, body: responseData || responseText };
+    throw error;
+  }
+
+  const reports = Array.isArray(responseData?.reports) ? responseData.reports : [];
+  return reports.find((item) => item?.date === day) || reports[0] || null;
 };

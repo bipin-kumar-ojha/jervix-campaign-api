@@ -12,6 +12,7 @@ import {
   getCampaignHistory,
   getCampaignHistoryById,
   getCampaignLeads,
+  getCampaignQuota,
   getContactGroups,
   getEmailTemplateById,
   getEmailTemplates,
@@ -203,6 +204,7 @@ router.delete("/templates/:id", idParamValidation, validateRequest, deleteEmailT
 router.post("/test", sendTestValidation, validateRequest, sendTestCampaignEmail);
 router.post("/send", sendCampaignValidation, validateRequest, launchEmailCampaign);
 
+router.get("/quota", getCampaignQuota);
 router.get("/history", getCampaignHistory);
 router.post("/history/sync", syncAllCampaignStatuses);
 router.get("/history/:id", idParamValidation, validateRequest, getCampaignHistoryById);

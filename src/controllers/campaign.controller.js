@@ -8,7 +8,11 @@ import Partner from "../models/partner.model.js";
 import { env } from "../config/env.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/ApiError.js";
-import { sendEmail } from "../services/mail.service.js";
+import {
+  fetchBrevoAccount,
+  fetchBrevoDailyReport,
+  sendEmail,
+} from "../services/mail.service.js";
 import { logAudit } from "../services/audit.service.js";
 import {
   applyEventsToCampaign,
@@ -1000,6 +1004,115 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
     success: true,
     message: "Campaign dispatched.",
     data: serializeCampaign(payload),
+  });
+});
+
+export const selectBrevoEmailPlan = (plans = []) => {
+  if (!Array.isArray(plans) || plans.length === 0) return null;
+
+  const bySendLimit = plans.find((entry) => entry?.creditsType === "sendLimit");
+  if (bySendLimit) return bySendLimit;
+
+  const byEmailType = plans.find(
+    (entry) =>
+      (entry?.type === "free" || entry?.type === "payAsYouGo")
+      && entry?.creditsType !== "sms"
+      && String(entry?.type || "").toLowerCase() !== "sms",
+  );
+  return byEmailType || null;
+};
+
+const getBrevoDailyLimit = () => {
+  const parsed = Number.parseInt(process.env.BREVO_DAILY_LIMIT || "300", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 300;
+};
+
+const sumSentTodayFromHistory = async (ownerId, now = new Date()) => {
+  const startOfDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const endOfDay = new Date(startOfDay.getTime() + 24 * 60 * 60 * 1000);
+
+  const campaigns = await EmailCampaign.find({
+    ownerId,
+    sentAt: { $gte: startOfDay, $lt: endOfDay },
+  })
+    .select("sent failed recipients")
+    .lean();
+
+  let totalSent = 0;
+  for (const campaign of campaigns) {
+    if (Array.isArray(campaign.recipients) && campaign.recipients.length > 0) {
+      totalSent += campaign.recipients.filter(
+        (r) => r?.status !== "Skipped" && r?.status !== "Queued",
+      ).length;
+    } else {
+      totalSent += Number(campaign.sent || 0) + Number(campaign.failed || 0);
+    }
+  }
+  return totalSent;
+};
+
+export const getCampaignQuota = asyncHandler(async (req, res) => {
+  const dailyLimit = getBrevoDailyLimit();
+  const now = new Date();
+  const todayIso = now.toISOString().slice(0, 10);
+  const updatedAt = now.toISOString();
+
+  if (process.env.BREVO_API_KEY?.trim()) {
+    const [accountResult, reportResult] = await Promise.allSettled([
+      fetchBrevoAccount(),
+      fetchBrevoDailyReport(todayIso),
+    ]);
+
+    const reportRequests = reportResult.status === "fulfilled"
+      && Number.isFinite(Number(reportResult.value?.requests))
+      ? Math.max(0, Number(reportResult.value.requests))
+      : null;
+
+    if (accountResult.status === "fulfilled") {
+      const selectedPlan = selectBrevoEmailPlan(accountResult.value?.plan);
+      const rawCredits = Number(selectedPlan?.credits);
+      if (selectedPlan && Number.isFinite(rawCredits)) {
+        const remainingToday = Math.max(0, rawCredits);
+        const usedToday = reportRequests !== null
+          ? reportRequests
+          : Math.max(0, dailyLimit - remainingToday);
+
+        return res.status(200).json({
+          dailyLimit,
+          usedToday,
+          remainingToday,
+          source: "brevo",
+          planType: selectedPlan.type || "free",
+          updatedAt,
+        });
+      }
+    }
+
+    if (reportRequests !== null) {
+      const usedToday = reportRequests;
+      const remainingToday = Math.max(0, dailyLimit - usedToday);
+
+      return res.status(200).json({
+        dailyLimit,
+        usedToday,
+        remainingToday,
+        source: "brevo",
+        planType: "free",
+        updatedAt,
+      });
+    }
+  }
+
+  const usedToday = await sumSentTodayFromHistory(req.user._id, now);
+  const remainingToday = Math.max(0, dailyLimit - usedToday);
+
+  return res.status(200).json({
+    dailyLimit,
+    usedToday,
+    remainingToday,
+    source: "history",
+    planType: "free",
+    updatedAt,
   });
 });
 
