@@ -14,6 +14,7 @@ import {
   sendEmail,
 } from "../services/mail.service.js";
 import { logAudit } from "../services/audit.service.js";
+import { logActivity } from "../services/activityLog.service.js";
 import {
   applyEventsToCampaign,
   normalizeBrevoEvent,
@@ -432,6 +433,19 @@ export const createCampaignLead = asyncHandler(async (req, res) => {
     category,
   });
 
+  await logActivity({
+    userId: ownerId,
+    action: "LEAD_CREATED",
+    category: "lead",
+    status: "success",
+    statusCode: 201,
+    resource: "CampaignLead",
+    resourceId: lead._id,
+    description: `Created contact ${lead.email}`,
+    metadata: { email: lead.email, businessName, source, groups },
+    req,
+  });
+
   res.status(201).json({
     success: true,
     message: "Contact created successfully.",
@@ -480,6 +494,19 @@ export const updateCampaignLead = asyncHandler(async (req, res) => {
     throw new ApiError(404, "Contact not found");
   }
 
+  await logActivity({
+    userId: req.user._id,
+    action: "LEAD_UPDATED",
+    category: "lead",
+    status: "success",
+    statusCode: 200,
+    resource: "CampaignLead",
+    resourceId: updated._id,
+    description: `Updated contact ${updated.email}`,
+    metadata: { email: updated.email, updatedFields: Object.keys(updates) },
+    req,
+  });
+
   res.status(200).json({
     success: true,
     message: "Contact updated successfully.",
@@ -522,6 +549,19 @@ export const createContactGroup = asyncHandler(async (req, res) => {
     description,
   });
 
+  await logActivity({
+    userId: ownerId,
+    action: "GROUP_CREATED",
+    category: "group",
+    status: "success",
+    statusCode: 201,
+    resource: "ContactGroup",
+    resourceId: group._id,
+    description: `Created contact group "${name}"`,
+    metadata: { name, description },
+    req,
+  });
+
   res.status(201).json({
     success: true,
     message: "Group created successfully.",
@@ -551,6 +591,19 @@ export const deleteContactGroup = asyncHandler(async (req, res) => {
     { $pull: { groups: exactGroupRegex } },
   );
 
+  await logActivity({
+    userId: req.user._id,
+    action: "GROUP_DELETED",
+    category: "group",
+    status: "success",
+    statusCode: 200,
+    resource: "ContactGroup",
+    resourceId: group._id,
+    description: `Deleted contact group "${group.name}"`,
+    metadata: { name: group.name },
+    req,
+  });
+
   res.status(200).json({
     success: true,
     message: "Group deleted.",
@@ -571,6 +624,19 @@ export const deleteCampaignLead = asyncHandler(async (req, res) => {
   if (!deleted) {
     throw new ApiError(404, "Contact not found");
   }
+
+  await logActivity({
+    userId: req.user._id,
+    action: "LEAD_DELETED",
+    category: "lead",
+    status: "success",
+    statusCode: 200,
+    resource: "CampaignLead",
+    resourceId: deleted._id,
+    description: `Deleted contact ${deleted.email || id}`,
+    metadata: { email: deleted.email || "" },
+    req,
+  });
 
   res.status(200).json({
     success: true,
@@ -643,8 +709,14 @@ export const unsubscribeCampaignLead = asyncHandler(async (req, res) => {
 
   await logAudit({
     userId: scopedOwnerId && mongoose.Types.ObjectId.isValid(scopedOwnerId) ? scopedOwnerId : null,
+    organizationId: scopedOrganizationId && mongoose.Types.ObjectId.isValid(scopedOrganizationId) ? scopedOrganizationId : null,
+    userEmail: email,
     action: "CAMPAIGN_UNSUBSCRIBED",
+    category: "lead",
+    status: "success",
+    statusCode: 200,
     resource: "CampaignLead",
+    description: `${email} unsubscribed from email campaigns`,
     metadata: { email, campaignId: campaignId || null, reason: reason || null },
     req,
   });
@@ -721,6 +793,19 @@ export const createEmailTemplate = asyncHandler(async (req, res) => {
     createdBy: req.user._id,
   });
 
+  await logActivity({
+    userId: req.user._id,
+    action: "TEMPLATE_CREATED",
+    category: "template",
+    status: "success",
+    statusCode: 201,
+    resource: "EmailTemplate",
+    resourceId: template._id,
+    description: `Created email template "${name}"`,
+    metadata: { name, subject },
+    req,
+  });
+
   res.status(201).json({
     success: true,
     message: "Template saved successfully.",
@@ -752,6 +837,19 @@ export const updateEmailTemplate = asyncHandler(async (req, res) => {
     throw new ApiError(404, "Template not found");
   }
 
+  await logActivity({
+    userId: req.user._id,
+    action: "TEMPLATE_UPDATED",
+    category: "template",
+    status: "success",
+    statusCode: 200,
+    resource: "EmailTemplate",
+    resourceId: template._id,
+    description: `Updated email template "${name}"`,
+    metadata: { name, subject },
+    req,
+  });
+
   res.status(200).json({
     success: true,
     message: "Template updated successfully.",
@@ -782,6 +880,19 @@ export const deleteEmailTemplate = asyncHandler(async (req, res) => {
   await EmailTemplate.findOneAndDelete({
     _id: id,
     ...tenantFilter,
+  });
+
+  await logActivity({
+    userId: req.user._id,
+    action: "TEMPLATE_DELETED",
+    category: "template",
+    status: "success",
+    statusCode: 200,
+    resource: "EmailTemplate",
+    resourceId: template._id,
+    description: `Deleted email template "${template.name || id}"`,
+    metadata: { name: template.name || "" },
+    req,
   });
 
   res.status(200).json({
@@ -836,7 +947,11 @@ export const sendTestCampaignEmail = asyncHandler(async (req, res) => {
   await logAudit({
     userId: req.user._id,
     action: "CAMPAIGN_TEST_SENT",
+    category: "campaign",
+    status: "success",
+    statusCode: 200,
     resource: "EmailCampaign",
+    description: `Sent test campaign email to ${testEmail}`,
     metadata: { testEmail, senderEmail: sender.senderEmail },
     req,
   });
@@ -1008,8 +1123,12 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
   await logAudit({
     userId: req.user._id,
     action: "CAMPAIGN_DISPATCHED",
+    category: "campaign",
+    status: "success",
+    statusCode: 201,
     resource: "EmailCampaign",
     resourceId: campaign._id,
+    description: `Dispatched campaign "${campaignTitle}" (${sentCount} sent, ${failedCount} failed, ${skippedCount} skipped)`,
     metadata: {
       campaignTitle,
       total: validRecipients.length,
@@ -1226,6 +1345,22 @@ export const syncCampaignStatus = asyncHandler(async (req, res) => {
 
   const result = await syncCampaignWithBrevo(campaign);
 
+  await logActivity({
+    userId: req.user._id,
+    action: "CAMPAIGN_SYNCED",
+    category: "campaign",
+    status: "success",
+    statusCode: 200,
+    resource: "EmailCampaign",
+    resourceId: campaign._id,
+    description: `Synced Brevo statuses for campaign "${campaign.campaignTitle || id}" (${result.updatedEventsCount} updates)`,
+    metadata: {
+      eventsProcessed: result.eventsProcessed,
+      updatedEventsCount: result.updatedEventsCount,
+    },
+    req,
+  });
+
   res.status(200).json({
     success: true,
     message: `Synced ${result.updatedEventsCount} status update(s) from Brevo.`,
@@ -1242,6 +1377,22 @@ export const syncAllCampaignStatuses = asyncHandler(async (req, res) => {
 
   const result = await syncCampaignsBatchWithBrevo(campaigns);
   const synced = result.campaigns.map(serializeCampaign);
+
+  await logActivity({
+    userId: req.user._id,
+    action: "CAMPAIGN_ALL_SYNCED",
+    category: "campaign",
+    status: "success",
+    statusCode: 200,
+    resource: "EmailCampaign",
+    description: `Synced Brevo statuses for ${synced.length} campaign(s) (${result.totalUpdatedEvents} updates)`,
+    metadata: {
+      campaignsCount: synced.length,
+      updatedCampaigns: result.updatedCampaigns,
+      totalUpdatedEvents: result.totalUpdatedEvents,
+    },
+    req,
+  });
 
   res.status(200).json({
     success: true,
@@ -1338,6 +1489,19 @@ export const handleBrevoWebhook = asyncHandler(async (req, res) => {
         { upsert: true },
       ).catch(() => null);
     }
+  }
+
+  if (matched > 0) {
+    await logActivity({
+      action: "BREVO_WEBHOOK_PROCESSED",
+      category: "webhook",
+      status: "success",
+      statusCode: 200,
+      resource: "BrevoWebhook",
+      description: `Processed Brevo webhook (${matched} matched, ${updated} updated)`,
+      metadata: { received: rawEvents.length, matched, updated },
+      req,
+    });
   }
 
   res.status(200).json({

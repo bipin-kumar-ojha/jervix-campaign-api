@@ -8,8 +8,9 @@ import { ClientFollowUp } from "../models/clientFollowUp.model.js";
 import { EmailTemplate } from "../models/emailTemplate.model.js";
 import { EmailCampaign } from "../models/emailCampaign.model.js";
 import { AuditLog } from "../models/auditLog.model.js";
+import { ActivityLog } from "../models/activityLog.model.js";
 
-const models = [Organization, User, CampaignLead, ContactGroup, ClientFollowUp, EmailTemplate, EmailCampaign, AuditLog];
+const models = [Organization, User, CampaignLead, ContactGroup, ClientFollowUp, EmailTemplate, EmailCampaign, AuditLog, ActivityLog];
 
 const run = async () => {
   await connectDatabase();

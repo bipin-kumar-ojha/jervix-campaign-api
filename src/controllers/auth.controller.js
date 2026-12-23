@@ -6,6 +6,7 @@ import { env } from "../config/env.js";
 import { ApiError } from "../utils/ApiError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { logAudit } from "../services/audit.service.js";
+import { logActivity } from "../services/activityLog.service.js";
 import { sendEmail } from "../services/mail.service.js";
 import { parseCookies } from "../middlewares/auth.middleware.js";
 import {
@@ -109,6 +110,18 @@ export const register = asyncHandler(async (req, res) => {
 
   const existing = await User.findOne({ email: normalizedEmail }).lean();
   if (existing) {
+    await logAudit({
+      action: "REGISTER_FAILED_DUPLICATE",
+      category: "auth",
+      status: "blocked",
+      statusCode: 409,
+      userEmail: normalizedEmail,
+      userName: name,
+      resource: "Auth",
+      description: `Duplicate registration attempt for ${normalizedEmail}`,
+      metadata: { email: normalizedEmail, companyName },
+      req,
+    });
     throw new ApiError(409, "An account with this email already exists");
   }
 
@@ -162,9 +175,16 @@ export const register = asyncHandler(async (req, res) => {
   await logAudit({
     userId: user._id,
     organizationId: organization._id,
+    userEmail: user.email,
+    userName: user.name,
+    userRole: user.role,
     action: "USER_REGISTERED",
+    category: "auth",
+    status: "success",
+    statusCode: 201,
     resource: "Auth",
     resourceId: user._id,
+    description: `New user registered (${user.email}) for ${user.companyName} — pending approval`,
     metadata: {
       email: user.email,
       companyName: user.companyName,
@@ -205,8 +225,13 @@ export const login = asyncHandler(async (req, res) => {
   if (!user) {
     await logAudit({
       action: "LOGIN_FAILED",
+      category: "auth",
+      status: "failure",
+      statusCode: 401,
+      userEmail: normalizedEmail,
       resource: "Auth",
-      metadata: { email: normalizedEmail },
+      description: `Failed login attempt — account not found (${normalizedEmail})`,
+      metadata: { email: normalizedEmail, reason: "user_not_found" },
       req,
     });
     throw new ApiError(401, "Invalid email or password");
@@ -215,8 +240,17 @@ export const login = asyncHandler(async (req, res) => {
   if (user.isLocked()) {
     await logAudit({
       userId: user._id,
+      organizationId: user.organizationId || null,
+      userEmail: user.email,
+      userName: user.name,
+      userRole: user.role,
       action: "ACCOUNT_LOCKED_LOGIN_ATTEMPT",
+      category: "auth",
+      status: "blocked",
+      statusCode: 423,
       resource: "Auth",
+      description: `Locked account login attempt for ${user.email}`,
+      metadata: { email: user.email, lockUntil: user.lockUntil },
       req,
     });
     throw new ApiError(
@@ -230,9 +264,22 @@ export const login = asyncHandler(async (req, res) => {
     await user.incrementLoginAttempts();
     await logAudit({
       userId: user._id,
+      organizationId: user.organizationId || null,
+      userEmail: user.email,
+      userName: user.name,
+      userRole: user.role,
       action: "LOGIN_FAILED",
+      category: "auth",
+      status: "failure",
+      statusCode: 401,
       resource: "Auth",
-      metadata: { email: normalizedEmail },
+      description: `Failed login attempt — wrong password (${user.email})`,
+      metadata: {
+        email: normalizedEmail,
+        reason: "invalid_password",
+        loginAttempts: user.loginAttempts,
+        locked: Boolean(user.isLocked?.()),
+      },
       req,
     });
     throw new ApiError(401, "Invalid email or password");
@@ -242,9 +289,17 @@ export const login = asyncHandler(async (req, res) => {
   if (approvalStatus === "pending") {
     await logAudit({
       userId: user._id,
+      organizationId: user.organizationId || null,
+      userEmail: user.email,
+      userName: user.name,
+      userRole: user.role,
       action: "LOGIN_BLOCKED_PENDING_APPROVAL",
+      category: "auth",
+      status: "blocked",
+      statusCode: 403,
       resource: "Auth",
-      metadata: { email: normalizedEmail },
+      description: `Login blocked — account pending approval (${user.email})`,
+      metadata: { email: normalizedEmail, approvalStatus: "pending" },
       req,
     });
     throw new ApiError(403, APPROVAL_MESSAGES.PENDING_LOGIN);
@@ -252,9 +307,17 @@ export const login = asyncHandler(async (req, res) => {
   if (approvalStatus === "rejected") {
     await logAudit({
       userId: user._id,
+      organizationId: user.organizationId || null,
+      userEmail: user.email,
+      userName: user.name,
+      userRole: user.role,
       action: "LOGIN_BLOCKED_REJECTED",
+      category: "auth",
+      status: "blocked",
+      statusCode: 403,
       resource: "Auth",
-      metadata: { email: normalizedEmail },
+      description: `Login blocked — account rejected (${user.email})`,
+      metadata: { email: normalizedEmail, approvalStatus: "rejected" },
       req,
     });
     throw new ApiError(403, APPROVAL_MESSAGES.REJECTED);
@@ -284,8 +347,18 @@ export const login = asyncHandler(async (req, res) => {
 
   await logAudit({
     userId: user._id,
+    organizationId: user.organizationId || null,
+    userEmail: user.email,
+    userName: user.name,
+    userRole: user.role,
+    isSuperAdmin: Boolean(user.isSuperAdmin),
     action: "LOGIN_SUCCESS",
+    category: "auth",
+    status: "success",
+    statusCode: 200,
     resource: "Auth",
+    description: `${user.email} logged in successfully`,
+    metadata: { email: user.email, rememberMe },
     req,
   });
 
@@ -319,6 +392,23 @@ export const me = asyncHandler(async (req, res) => {
     throw new ApiError(403, APPROVAL_MESSAGES.REJECTED);
   }
 
+  await logActivity({
+    userId: user._id,
+    organizationId: user.organizationId || null,
+    userEmail: user.email,
+    userName: user.name,
+    userRole: user.role,
+    isSuperAdmin: Boolean(user.isSuperAdmin),
+    action: "PROFILE_VIEWED",
+    category: "auth",
+    status: "success",
+    statusCode: 200,
+    resource: "Auth",
+    resourceId: user._id,
+    description: `${user.email} fetched profile`,
+    req,
+  });
+
   res.status(200).json({
     success: true,
     user: formatPublicUser(user),
@@ -327,6 +417,22 @@ export const me = asyncHandler(async (req, res) => {
 
 export const updateProfile = asyncHandler(async (req, res) => {
   if (isProtectedSuperAdmin(req.user)) {
+    await logAudit({
+      userId: req.user._id,
+      organizationId: req.user.organizationId || null,
+      userEmail: req.user.email,
+      userName: req.user.name,
+      userRole: req.user.role,
+      isSuperAdmin: true,
+      action: "SUPERADMIN_MODIFICATION_BLOCKED",
+      category: "auth",
+      status: "blocked",
+      statusCode: 403,
+      resource: "User",
+      resourceId: req.user._id,
+      description: "Blocked attempt to update protected superadmin profile",
+      req,
+    });
     throw new ApiError(403, "Superadmin account cannot be updated or deleted.");
   }
 
@@ -363,9 +469,18 @@ export const updateProfile = asyncHandler(async (req, res) => {
 
   await logAudit({
     userId: req.user._id,
+    organizationId: req.user.organizationId || null,
+    userEmail: user.email,
+    userName: user.name,
+    userRole: user.role,
+    isSuperAdmin: Boolean(user.isSuperAdmin),
     action: "PROFILE_UPDATED",
+    category: "auth",
+    status: "success",
+    statusCode: 200,
     resource: "Auth",
     resourceId: req.user._id,
+    description: `${user.email} updated profile (${Object.keys(updates).join(", ")})`,
     metadata: { updatedFields: Object.keys(updates) },
     req,
   });
@@ -395,7 +510,11 @@ export const refresh = asyncHandler(async (req, res) => {
   } catch {
     await logAudit({
       action: "TOKEN_REFRESH_FAILED",
+      category: "auth",
+      status: "failure",
+      statusCode: 401,
       resource: "Auth",
+      description: "Refresh token verification failed",
       req,
     });
     throw new ApiError(401, "Invalid refresh token");
@@ -409,7 +528,7 @@ export const refresh = asyncHandler(async (req, res) => {
     _id: decoded.sub,
     isActive: true,
     isDeleted: false,
-  }).select("+sessions.token tokenVersion approvalStatus");
+  }).select("+sessions.token name email role organizationId isSuperAdmin tokenVersion approvalStatus");
 
   if (!user) {
     throw new ApiError(401, "Invalid refresh token");
@@ -436,8 +555,18 @@ export const refresh = asyncHandler(async (req, res) => {
 
     await logAudit({
       userId: user._id,
+      organizationId: user.organizationId || null,
+      userEmail: user.email || "",
+      userName: user.name || "",
+      userRole: user.role || "",
+      isSuperAdmin: Boolean(user.isSuperAdmin),
       action: "TOKEN_THEFT_DETECTED",
+      category: "auth",
+      status: "blocked",
+      statusCode: 401,
       resource: "Auth",
+      resourceId: user._id,
+      description: `Refresh token mismatch / possible token theft for ${user.email || user._id}`,
       req,
     });
     throw new ApiError(401, "Refresh token mismatch");
@@ -452,8 +581,18 @@ export const refresh = asyncHandler(async (req, res) => {
 
   await logAudit({
     userId: user._id,
+    organizationId: user.organizationId || null,
+    userEmail: user.email || "",
+    userName: user.name || "",
+    userRole: user.role || "",
+    isSuperAdmin: Boolean(user.isSuperAdmin),
     action: "TOKEN_REFRESH",
+    category: "auth",
+    status: "success",
+    statusCode: 200,
     resource: "Auth",
+    resourceId: user._id,
+    description: `${user.email || user._id} refreshed session token`,
     req,
   });
 
@@ -480,8 +619,17 @@ export const logout = asyncHandler(async (req, res) => {
 
   await logAudit({
     userId,
+    organizationId: req.user.organizationId || null,
+    userEmail: req.user.email,
+    userName: req.user.name,
+    userRole: req.user.role,
+    isSuperAdmin: Boolean(req.user.isSuperAdmin),
     action: "LOGOUT",
+    category: "auth",
+    status: "success",
+    statusCode: 200,
     resource: "Auth",
+    description: `${req.user.email || userId} logged out`,
     req,
   });
 

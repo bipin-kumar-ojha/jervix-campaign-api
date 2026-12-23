@@ -145,8 +145,12 @@ export const createFollowUp = asyncHandler(async (req, res) => {
   await logAudit({
     userId: req.user._id,
     action: "FOLLOW_UP_CREATED",
+    category: "follow_up",
+    status: "success",
+    statusCode: 201,
     resource: "ClientFollowUp",
     resourceId: created._id,
+    description: `Created follow-up for "${businessName}" (${channel})`,
     metadata: { businessName, channel, outcome },
     req,
   });
@@ -230,6 +234,19 @@ export const updateFollowUp = asyncHandler(async (req, res) => {
     throw new ApiError(404, "Follow-up record not found");
   }
 
+  await logAudit({
+    userId: req.user._id,
+    action: "FOLLOW_UP_UPDATED",
+    category: "follow_up",
+    status: "success",
+    statusCode: 200,
+    resource: "ClientFollowUp",
+    resourceId: updated._id,
+    description: `Updated follow-up for "${updated.businessName}"`,
+    metadata: { updatedFields: Object.keys(updates) },
+    req,
+  });
+
   res.status(200).json({
     success: true,
     data: serializeFollowUp(updated),
@@ -287,8 +304,12 @@ export const addFollowUpLog = asyncHandler(async (req, res) => {
   await logAudit({
     userId: req.user._id,
     action: "FOLLOW_UP_LOG_ADDED",
+    category: "follow_up",
+    status: "success",
+    statusCode: 200,
     resource: "ClientFollowUp",
     resourceId: doc._id,
+    description: `Added follow-up log for "${doc.businessName}"`,
     metadata: { channel: doc.channel, outcome: doc.outcome, followUpDate: doc.followUpDate || null },
     req,
   });
@@ -317,8 +338,12 @@ export const deleteFollowUp = asyncHandler(async (req, res) => {
   await logAudit({
     userId: req.user._id,
     action: "FOLLOW_UP_DELETED",
+    category: "follow_up",
+    status: "success",
+    statusCode: 200,
     resource: "ClientFollowUp",
     resourceId: deleted._id,
+    description: `Deleted follow-up for "${deleted.businessName || id}"`,
     req,
   });
 

@@ -12,10 +12,12 @@ import { authMiddleware, requireSuperAdmin } from "../middlewares/auth.middlewar
 import { loginRateLimiter, registerRateLimiter } from "../middlewares/rateLimit.middleware.js";
 import { validateRequest } from "../middlewares/validateRequest.js";
 import {
+  listActivityLogs,
   listAdminUsers,
   updateUserApproval,
 } from "../controllers/admin.controller.js";
 import {
+  listLogsValidation,
   listUsersValidation,
   updateApprovalValidation,
 } from "./admin.routes.js";
@@ -127,6 +129,24 @@ router.patch(
   updateApprovalValidation,
   validateRequest,
   updateUserApproval,
+);
+
+router.get(
+  "/logs",
+  authMiddleware,
+  requireSuperAdmin,
+  listLogsValidation,
+  validateRequest,
+  listActivityLogs,
+);
+
+router.get(
+  "/activity-logs",
+  authMiddleware,
+  requireSuperAdmin,
+  listLogsValidation,
+  validateRequest,
+  listActivityLogs,
 );
 
 export default router;

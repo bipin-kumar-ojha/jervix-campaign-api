@@ -6,6 +6,7 @@ import {
   APPROVAL_MESSAGES,
   getEffectiveApprovalStatus,
 } from "../utils/approval.util.js";
+import { logActivity } from "../services/activityLog.service.js";
 
 export const parseCookies = (cookieHeader = "") => {
   const cookies = {};
@@ -116,6 +117,15 @@ export const authMiddleware = async (req, res, next) => {
 
 export const requireAdmin = (req, res, next) => {
   if (req.user?.role !== "admin" && !req.user?.isSuperAdmin) {
+    logActivity({
+      action: "AUTH_FORBIDDEN_ADMIN",
+      category: "auth",
+      status: "blocked",
+      resource: "Admin",
+      statusCode: 403,
+      description: `Non-admin user ${req.user?.email || "unknown"} attempted to access admin endpoint`,
+      req,
+    }).catch(() => null);
     return next(new ApiError(403, "Forbidden: admin access required"));
   }
   return next();
@@ -124,6 +134,15 @@ export const requireAdmin = (req, res, next) => {
 export const requireSuperAdmin = (req, res, next) => {
   const email = String(req.user?.email || "").trim().toLowerCase();
   if (req.user?.isSuperAdmin !== true || email !== env.superAdminEmail) {
+    logActivity({
+      action: "AUTH_FORBIDDEN_SUPERADMIN",
+      category: "auth",
+      status: "blocked",
+      resource: "SuperAdmin",
+      statusCode: 403,
+      description: `Unauthorized superadmin access attempt by ${email || "unknown"}`,
+      req,
+    }).catch(() => null);
     return next(new ApiError(403, "Forbidden: superadmin access required"));
   }
   return next();

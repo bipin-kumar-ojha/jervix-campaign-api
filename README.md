@@ -56,10 +56,12 @@ See [.env.example](./.env.example).
 - `POST /logout` — Revoke tokens & clear auth cookies
 - `GET /users?status=pending|approved|rejected|all` — **Superadmin only (`info@jervix.com`)**: list all registered users (never returns `password` / `sessions`) as `{ success, users, data }`
 - `PATCH /users/:id/approval` — **Superadmin only (`info@jervix.com`)**: accepts `{ approvalStatus: "approved" | "rejected" | "pending" }` (or `status` / `isApproved` boolean); emails confirmation on transition to `approved`
+- `GET /logs` (alias `GET /activity-logs`) — **Superadmin only (`info@jervix.com`)**: list all activity logs with filters (`page`, `limit`, `action`, `category`, `status`, `email`, `organizationId`, `userId`, `search`, `startDate`, `endDate`), summary counts, and pagination
 
-### Admin User Approvals (`/api/v1/admin` and `/api/admin`, superadmin only)
+### Admin User Approvals & Activity Logs (`/api/v1/admin` and `/api/admin`, superadmin only)
 - `GET /users?status=pending|approved|rejected|all` — Same handler as `GET /api/v1/auth/users`
 - `PATCH /users/:id/approval` — Same handler as `PATCH /api/v1/auth/users/:id/approval`
+- `GET /logs` (alias `GET /activity-logs`) — Same handler as `GET /api/v1/auth/logs`
 
 All auth endpoints support both `Authorization: Bearer <token>` and HTTP-only cookies.
 
@@ -100,6 +102,7 @@ Stored in its own `client_follow_ups` collection (separate from `campaignleads`)
 To stay safe even if temporarily connected to the same MongoDB database as `jervixOne_api`:
 - Users are stored in `campaign_users` (does not collide with `jervixOne_api`'s `users` collection).
 - Audit logs are stored in `campaign_audit_logs`.
+- Activity logs (all auth attempts, login/logout, rate limits, blocked superadmin access, admin actions, leads, groups, templates, campaigns, webhooks, and follow-ups) are stored in `campaign_activity_logs`.
 - Contacts, templates, and campaigns are scoped by `ownerId`.
 
 ## Scripts
