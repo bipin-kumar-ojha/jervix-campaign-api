@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
-import { User } from "../models/user.model.js";
+import { User, isProtectedSuperAdmin } from "../models/user.model.js";
 import { Organization } from "../models/organization.model.js";
 import { env } from "../config/env.js";
 import { ApiError } from "../utils/ApiError.js";
@@ -326,6 +326,10 @@ export const me = asyncHandler(async (req, res) => {
 });
 
 export const updateProfile = asyncHandler(async (req, res) => {
+  if (isProtectedSuperAdmin(req.user)) {
+    throw new ApiError(403, "Superadmin account cannot be updated or deleted.");
+  }
+
   const updates = {};
 
   if (typeof req.body.name === "string" && req.body.name.trim()) {

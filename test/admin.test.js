@@ -306,14 +306,33 @@ test("PATCH /api/v1/auth/users/:id/approval supports approvalStatus, status, and
     const token = signAccessToken(superAdminUser._id, 0);
     const headers = { Authorization: `Bearer ${token}` };
 
-    // Prevent rejecting self (superadmin)
-    const selfRes = await invokeApp({
+    // Prevent ANY update (reject, pending, or approve) on superadmin
+    const selfRejectRes = await invokeApp({
       method: "PATCH",
       url: `/api/v1/auth/users/${superAdminUser._id}/approval`,
       headers,
       body: { approvalStatus: "rejected" },
     });
-    assert.equal(selfRes.status, 400);
+    assert.equal(selfRejectRes.status, 403);
+    assert.match(selfRejectRes.json?.message || "", /superadmin/i);
+
+    const selfApproveRes = await invokeApp({
+      method: "PATCH",
+      url: `/api/v1/auth/users/${superAdminUser._id}/approval`,
+      headers,
+      body: { approvalStatus: "approved" },
+    });
+    assert.equal(selfApproveRes.status, 403);
+
+    // Prevent updating superadmin via PUT /api/v1/auth/profile
+    const selfProfileRes = await invokeApp({
+      method: "PUT",
+      url: "/api/v1/auth/profile",
+      headers,
+      body: { name: "Hacked Name" },
+    });
+    assert.equal(selfProfileRes.status, 403);
+    assert.match(selfProfileRes.json?.message || "", /superadmin/i);
 
     // Approve via isApproved: true
     const approveRes = await invokeApp({
@@ -358,4 +377,44 @@ test("PATCH /api/v1/auth/users/:id/approval supports approvalStatus, status, and
     User.findOneAndUpdate = originals.findOneAndUpdate;
     globalThis.fetch = originals.fetch;
   }
+});
+
+test("User schema hooks block deleting or mutating protected fields on superadmin", async () => {
+  const superDoc = new User({
+    name: "Jervix Super Admin",
+    email: "info@jervix.com",
+    password: "securepassword123",
+    companyName: "Jervix Technologies",
+    role: "admin",
+    isSuperAdmin: true,
+    approvalStatus: "approved",
+  });
+  superDoc.isNew = false;
+
+  // Document delete blocked
+  await assert.rejects(() => superDoc.deleteOne(), /Superadmin account cannot be deleted/i);
+
+  // Query deletes blocked when filter targets superadmin
+  await assert.rejects(
+    () => User.deleteOne({ isSuperAdmin: true }),
+    /Superadmin account cannot be deleted/i,
+  );
+  await assert.rejects(
+    () => User.findOneAndDelete({ email: "info@jervix.com" }),
+    /Superadmin account cannot be deleted/i,
+  );
+
+  // Protected field updates blocked
+  await assert.rejects(
+    () => User.updateOne({ email: "info@jervix.com" }, { $set: { role: "owner" } }),
+    /Superadmin account cannot be updated/i,
+  );
+  await assert.rejects(
+    () => User.findOneAndUpdate({ isSuperAdmin: true }, { $set: { isDeleted: true } }),
+    /Superadmin account cannot be updated/i,
+  );
+
+  // Document save changing protected field blocked
+  superDoc.name = "Changed Name";
+  await assert.rejects(() => superDoc.save(), /Superadmin account cannot be updated/i);
 });

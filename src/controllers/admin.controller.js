@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import { User } from "../models/user.model.js";
+import { User, isProtectedSuperAdmin } from "../models/user.model.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/ApiError.js";
 import { logAudit } from "../services/audit.service.js";
@@ -100,8 +100,8 @@ export const updateUserApproval = asyncHandler(async (req, res) => {
     throw new ApiError(404, "User not found");
   }
 
-  if (existing.isSuperAdmin && nextStatus !== "approved") {
-    throw new ApiError(400, "The superadmin account cannot be set to pending or rejected");
+  if (isProtectedSuperAdmin(existing)) {
+    throw new ApiError(403, "Superadmin account cannot be updated or deleted.");
   }
 
   const previousStatus = getEffectiveApprovalStatus(existing);

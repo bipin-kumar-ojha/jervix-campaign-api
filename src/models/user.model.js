@@ -1,9 +1,79 @@
 import mongoose from "mongoose";
 import bcrypt from "bcrypt";
+import { ApiError } from "../utils/ApiError.js";
 
 const SALT_ROUNDS = 12;
 
 export const APPROVAL_STATUSES = ["pending", "approved", "rejected"];
+
+const PROTECTED_SUPERADMIN_FIELDS = new Set([
+  "name",
+  "email",
+  "companyName",
+  "role",
+  "organizationId",
+  "isSuperAdmin",
+  "approvalStatus",
+  "approvedAt",
+  "approvedBy",
+  "isActive",
+  "isDeleted",
+  "password",
+  "defaultSenderName",
+  "defaultSenderEmail",
+]);
+
+const getSuperAdminEmail = () =>
+  String(process.env.SUPER_ADMIN_EMAIL || "info@jervix.com").trim().toLowerCase();
+
+export const isProtectedSuperAdmin = (user) => {
+  if (!user) return false;
+  return (
+    user.isSuperAdmin === true
+    || String(user.email || "").trim().toLowerCase() === getSuperAdminEmail()
+  );
+};
+
+const extractUpdatedFieldNames = (update = {}) => {
+  const fields = new Set();
+  if (!update || typeof update !== "object") return fields;
+
+  for (const [key, value] of Object.entries(update)) {
+    if (key.startsWith("$")) {
+      if (value && typeof value === "object") {
+        for (const subKey of Object.keys(value)) {
+          fields.add(subKey.split(".")[0]);
+        }
+      }
+    } else {
+      fields.add(key.split(".")[0]);
+    }
+  }
+  return fields;
+};
+
+const queryMatchesSuperAdmin = async (query) => {
+  const filter = query.getFilter?.() || {};
+  const superAdminEmail = getSuperAdminEmail();
+
+  if (filter.isSuperAdmin === true) return true;
+  if (String(filter.email || "").trim().toLowerCase() === superAdminEmail) return true;
+
+  if (mongoose.connection.readyState === 1 && query.model?.collection) {
+    const existing = await query.model.collection.findOne(
+      {
+        $and: [
+          filter,
+          { $or: [{ isSuperAdmin: true }, { email: superAdminEmail }] },
+        ],
+      },
+      { projection: { _id: 1, isSuperAdmin: 1, email: 1 } },
+    );
+    return Boolean(existing);
+  }
+
+  return false;
+};
 
 const sessionSchema = new mongoose.Schema(
   {
@@ -155,8 +225,41 @@ const userSchema = new mongoose.Schema(
 );
 
 userSchema.pre("save", async function () {
+  if (!this.isNew && isProtectedSuperAdmin(this)) {
+    const modifiedProtected = this.modifiedPaths().some((p) =>
+      PROTECTED_SUPERADMIN_FIELDS.has(p.split(".")[0]),
+    );
+    if (modifiedProtected) {
+      throw new ApiError(403, "Superadmin account cannot be updated.");
+    }
+  }
+
   if (!this.isModified("password")) return;
   this.password = await bcrypt.hash(this.password, SALT_ROUNDS);
+});
+
+userSchema.pre(["deleteOne", "deleteMany", "findOneAndDelete"], { query: true, document: false }, async function () {
+  if (await queryMatchesSuperAdmin(this)) {
+    throw new ApiError(403, "Superadmin account cannot be deleted.");
+  }
+});
+
+userSchema.pre("deleteOne", { document: true, query: false }, async function () {
+  if (isProtectedSuperAdmin(this)) {
+    throw new ApiError(403, "Superadmin account cannot be deleted.");
+  }
+});
+
+userSchema.pre(["findOneAndUpdate", "updateOne", "updateMany"], async function () {
+  const touchedFields = extractUpdatedFieldNames(this.getUpdate());
+  const touchesProtected = [...touchedFields].some((field) =>
+    PROTECTED_SUPERADMIN_FIELDS.has(field),
+  );
+  if (!touchesProtected) return;
+
+  if (await queryMatchesSuperAdmin(this)) {
+    throw new ApiError(403, "Superadmin account cannot be updated.");
+  }
 });
 
 userSchema.methods.comparePassword = async function (password) {
