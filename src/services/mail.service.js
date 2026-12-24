@@ -11,6 +11,58 @@ let smtpTransporter;
 
 const getBrevoApiKey = () => process.env.BREVO_API_KEY?.trim();
 
+const getBrevoTimeoutMs = () => {
+  const parsed = Number.parseInt(process.env.BREVO_TIMEOUT_MS || "10000", 10);
+  return Number.isFinite(parsed) && parsed >= 1000 ? parsed : 10000;
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const parseRetryAfterMs = (response) => {
+  const raw = response?.headers?.get?.("retry-after");
+  if (!raw) return 0;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(seconds * 1000, 5000);
+  }
+  const dateMs = Date.parse(raw);
+  if (!Number.isNaN(dateMs)) {
+    return Math.min(Math.max(0, dateMs - Date.now()), 5000);
+  }
+  return 0;
+};
+
+const RETRYABLE_NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EAI_AGAIN",
+  "ECONNABORTED",
+  "EPIPE",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+export const isRetryableBrevoError = (error) => {
+  if (!error) return false;
+  const status = Number(error.code || error.response?.status || 0);
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  if (status >= 400 && status < 500) {
+    return false;
+  }
+  if (error.name === "TimeoutError" || error.name === "AbortError") {
+    return true;
+  }
+  const causeCode = error.cause?.code || error.code;
+  if (typeof causeCode === "string" && RETRYABLE_NETWORK_CODES.has(causeCode)) {
+    return true;
+  }
+  return /timed?\s*out|fetch failed|network|socket hang up/i.test(String(error.message || ""));
+};
+
 const hasSmtpConfig = () =>
   Boolean(
     (process.env.SMTP_HOST || process.env.MAIL_HOST)
@@ -94,10 +146,10 @@ const getSmtpTransporter = () => {
     secure: secureValue ? secureValue === "true" : port === 465,
     auth,
     pool: true,
-    maxConnections: 3,
-    connectionTimeout: 10000,
-    greetingTimeout: 10000,
-    socketTimeout: 20000,
+    maxConnections: 5,
+    connectionTimeout: 8000,
+    greetingTimeout: 8000,
+    socketTimeout: 15000,
   });
 
   return smtpTransporter;
@@ -131,16 +183,28 @@ const postBrevoEmail = async (apiKey, message) => {
     ...(message.tags ? { tags: message.tags } : {}),
   };
 
-  const response = await fetch(BREVO_API_URL, {
-    method: "POST",
-    headers: {
-      accept: "application/json",
-      "content-type": "application/json",
-      "api-key": apiKey,
-    },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(15000),
-  });
+  const timeoutMs = getBrevoTimeoutMs();
+  let response;
+  try {
+    response = await fetch(BREVO_API_URL, {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        "api-key": apiKey,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+      const timeoutErr = new Error(`Brevo request timed out after ${timeoutMs}ms`);
+      timeoutErr.name = err.name;
+      timeoutErr.code = "ETIMEDOUT";
+      throw timeoutErr;
+    }
+    throw err;
+  }
 
   const responseText = await response.text();
   let responseData = null;
@@ -155,6 +219,7 @@ const postBrevoEmail = async (apiKey, message) => {
       responseData?.message || responseData?.code || `Brevo API error (${response.status})`,
     );
     error.code = response.status;
+    error.retryAfterMs = parseRetryAfterMs(response);
     error.response = { status: response.status, body: responseData || responseText };
     throw error;
   }
@@ -162,14 +227,36 @@ const postBrevoEmail = async (apiKey, message) => {
   return responseData;
 };
 
-const sendWithBrevo = async (message, { fromName } = {}) => {
+const sendWithBrevo = async (
+  message,
+  { fromName, maxRetries = 2, onFallbackSender } = {},
+) => {
   const apiKey = getBrevoApiKey();
   if (!apiKey) {
     throw new Error("BREVO_API_KEY is not configured");
   }
 
+  const executeWithRetries = async (msg) => {
+    const totalAttempts = Math.max(1, maxRetries + 1);
+    let lastError;
+    for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
+      try {
+        return await postBrevoEmail(apiKey, msg);
+      } catch (err) {
+        lastError = err;
+        const canRetry = attempt < totalAttempts - 1 && isRetryableBrevoError(err);
+        if (!canRetry) {
+          throw err;
+        }
+        const backoffMs = err.retryAfterMs || (attempt === 0 ? 400 : 1000);
+        await sleep(backoffMs);
+      }
+    }
+    throw lastError;
+  };
+
   try {
-    return await postBrevoEmail(apiKey, message);
+    return await executeWithRetries(message);
   } catch (error) {
     const requestedEmail = message.from?.email;
     const defaultFrom = getDefaultSenderString();
@@ -181,7 +268,8 @@ const sendWithBrevo = async (message, { fromName } = {}) => {
       && requestedEmail
       && requestedEmail.toLowerCase() !== verifiedEnvEmail.toLowerCase()
     ) {
-      return postBrevoEmail(apiKey, {
+      onFallbackSender?.(verifiedEnvEmail);
+      return executeWithRetries({
         ...message,
         from: getSender(fromName),
         replyTo: message.replyTo || requestedEmail,
@@ -203,20 +291,36 @@ const sendWithSmtp = async (message) => {
   });
 };
 
-export const sendEmail = async ({ to, subject, html, from, fromName, replyTo, headers, tags }) => {
+export const sendEmail = async ({
+  to,
+  subject,
+  html,
+  from,
+  fromName,
+  replyTo,
+  headers,
+  tags,
+  allowSmtpFallback = true,
+  maxRetries = 2,
+  onFallbackSender,
+}) => {
   if (!from && !getDefaultSenderString()) {
     throw new Error("MAIL_FROM or BREVO_FROM_EMAIL is not configured");
   }
 
   const message = getMailMessage({ to, subject, html, from, fromName, replyTo, headers, tags });
+  const smtpFallbackEnabled =
+    allowSmtpFallback
+    && process.env.SMTP_FALLBACK_ENABLED !== "false"
+    && hasSmtpConfig();
 
   try {
-    return await sendWithBrevo(message, { fromName });
+    return await sendWithBrevo(message, { fromName, maxRetries, onFallbackSender });
   } catch (brevoError) {
     const brevoDetail = formatTransportError(brevoError);
     console.error("❌ Brevo error:", brevoError.response?.body || brevoError.message);
 
-    if (!hasSmtpConfig()) {
+    if (!smtpFallbackEnabled) {
       const error = new Error(`Email delivery failed — Brevo: ${brevoDetail}`);
       error.statusCode = 502;
       error.code = brevoError.code;

@@ -42,7 +42,13 @@ import {
 } from "../utils/tenantScope.util.js";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const BATCH_SIZE = 5;
+const PROGRESS_FLUSH_INTERVAL = 10;
+
+const getCampaignSendConcurrency = () => {
+  const parsed = Number.parseInt(process.env.CAMPAIGN_SEND_CONCURRENCY || "10", 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return 10;
+  return Math.min(parsed, 20);
+};
 
 const DEFAULT_PROMO_TEMPLATE = {
   name: "Free Single-Page Website – Valid till 31st Dec 2026",
@@ -1098,65 +1104,107 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
   }
 
   const campaignTag = `campaign:${campaign._id}`;
+  const concurrency = Math.min(getCampaignSendConcurrency(), Math.max(1, deliverableEntries.length));
+  const allowBulkSmtpFallback =
+    !process.env.BREVO_API_KEY?.trim()
+    || process.env.BULK_SMTP_FALLBACK === "true";
 
-  for (let i = 0; i < deliverableEntries.length; i += BATCH_SIZE) {
-    const batch = deliverableEntries.slice(i, i + BATCH_SIZE);
+  let useEnvFallbackSender = false;
+  let nextCursor = 0;
+  let completedSinceFlush = 0;
+  let isFlushing = false;
 
-    await Promise.all(
-      batch.map(async ({ recipient, index }) => {
-        const unsubscribeToken = createUnsubscribeToken({
-          email: recipient.email,
-          ownerId: req.user._id,
-          organizationId: req.user.organizationId || undefined,
-          campaignId: campaign._id,
+  const flushProgress = async () => {
+    if (deliverableEntries.length <= PROGRESS_FLUSH_INTERVAL || isFlushing) return;
+    isFlushing = true;
+    try {
+      await EmailCampaign.findByIdAndUpdate(campaign._id, {
+        $set: {
+          sent: sentCount,
+          failed: failedCount,
+          skipped: skippedCount,
+          recipients: updatedRecipients,
+        },
+      });
+    } catch {
+      // Final write after pool completes persists full state
+    } finally {
+      isFlushing = false;
+    }
+  };
+
+  const runWorker = async () => {
+    while (nextCursor < deliverableEntries.length) {
+      const current = deliverableEntries[nextCursor];
+      nextCursor += 1;
+      const { recipient, index } = current;
+
+      const unsubscribeToken = createUnsubscribeToken({
+        email: recipient.email,
+        ownerId: req.user._id,
+        organizationId: req.user.organizationId || undefined,
+        campaignId: campaign._id,
+      });
+      const unsubscribeUrl = buildUnsubscribeUrl({
+        email: recipient.email,
+        token: unsubscribeToken,
+        campaignId: campaign._id,
+      });
+      const mergeContext = {
+        name: recipient.name,
+        businessName: recipient.businessName,
+        unsubscribeUrl,
+      };
+      const mergedSubject = applyMergeTags(subject, mergeContext);
+      const mergedHtml = applyMergeTags(htmlContent, mergeContext, { escapeHtmlValues: true });
+
+      try {
+        const sendResult = await sendEmail({
+          to: recipient.email,
+          from: useEnvFallbackSender ? undefined : sender.from,
+          fromName: sender.fromName,
+          replyTo: sender.replyTo,
+          subject: mergedSubject,
+          html: mergedHtml,
+          headers: buildUnsubscribeHeaders(unsubscribeUrl),
+          tags: [campaignTag],
+          allowSmtpFallback: allowBulkSmtpFallback,
+          onFallbackSender: () => {
+            useEnvFallbackSender = true;
+          },
         });
-        const unsubscribeUrl = buildUnsubscribeUrl({
-          email: recipient.email,
-          token: unsubscribeToken,
-          campaignId: campaign._id,
-        });
-        const mergeContext = {
-          name: recipient.name,
-          businessName: recipient.businessName,
-          unsubscribeUrl,
+        sentCount += 1;
+        updatedRecipients[index] = {
+          ...recipient,
+          status: "Sent",
+          detail: "Accepted by Brevo (awaiting delivery status)",
+          messageId: trimString(sendResult?.messageId),
+          brevoEvent: sendResult?.messageId ? "request" : "",
+          lastEventAt: new Date(),
         };
-        const mergedSubject = applyMergeTags(subject, mergeContext);
-        const mergedHtml = applyMergeTags(htmlContent, mergeContext, { escapeHtmlValues: true });
+      } catch (error) {
+        failedCount += 1;
+        updatedRecipients[index] = {
+          ...recipient,
+          status: "Failed",
+          detail:
+            error?.response?.body?.errors?.[0]?.message
+            || error?.message
+            || "Delivery failed",
+        };
+      }
 
-        try {
-          const sendResult = await sendEmail({
-            to: recipient.email,
-            from: sender.from,
-            fromName: sender.fromName,
-            replyTo: sender.replyTo,
-            subject: mergedSubject,
-            html: mergedHtml,
-            headers: buildUnsubscribeHeaders(unsubscribeUrl),
-            tags: [campaignTag],
-          });
-          sentCount += 1;
-          updatedRecipients[index] = {
-            ...recipient,
-            status: "Sent",
-            detail: "Accepted by Brevo (awaiting delivery status)",
-            messageId: trimString(sendResult?.messageId),
-            brevoEvent: sendResult?.messageId ? "request" : "",
-            lastEventAt: new Date(),
-          };
-        } catch (error) {
-          failedCount += 1;
-          updatedRecipients[index] = {
-            ...recipient,
-            status: "Failed",
-            detail:
-              error?.response?.body?.errors?.[0]?.message
-              || error?.message
-              || "Delivery failed",
-          };
-        }
-      }),
-    );
-  }
+      completedSinceFlush += 1;
+      if (completedSinceFlush >= PROGRESS_FLUSH_INTERVAL) {
+        completedSinceFlush = 0;
+        await flushProgress();
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: concurrency }, () => runWorker()),
+  );
 
   const completedAt = new Date();
   const updatedCampaign = await EmailCampaign.findByIdAndUpdate(
