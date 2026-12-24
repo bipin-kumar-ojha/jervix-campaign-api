@@ -418,13 +418,35 @@ test("Leads CRUD scopes to owner and optionally merges legacy WebsiteLead/Partne
       url: "/api/v1/campaigns/leads/665200000000000000000030",
       headers,
       body: {
-        groups: ["Salon", "Bihar"],
-        phone: "+91 9876543210",
+        bounced: true,
+        emailStatus: "bounced",
+        bounceReason: "Marked invalid / bounced",
+        bouncedAt: "2026-12-24T11:45:00.000Z",
       },
     });
     assert.equal(patchRes.status, 200);
-    assert.deepEqual(patchRes.json?.data?.groups, ["Salon", "Bihar"]);
-    assert.equal(patchRes.json?.data?.phone, "+91 9876543210");
+    assert.equal(patchRes.json?.data?.bounced, true);
+    assert.equal(patchRes.json?.data?.emailStatus, "bounced");
+    assert.equal(patchRes.json?.data?.bounceStatus, "Bounced");
+    assert.equal(patchRes.json?.data?.bounceReason, "Marked invalid / bounced");
+    assert.equal(patchRes.json?.data?.bouncedAt, "2026-12-24T11:45:00.000Z");
+
+    const clearBounceRes = await invokeApp({
+      method: "PATCH",
+      url: "/api/v1/campaigns/leads/665200000000000000000030",
+      headers,
+      body: {
+        bounced: false,
+        emailStatus: "active",
+        bounceReason: "",
+        bouncedAt: null,
+      },
+    });
+    assert.equal(clearBounceRes.status, 200);
+    assert.equal(clearBounceRes.json?.data?.bounced, false);
+    assert.equal(clearBounceRes.json?.data?.emailStatus, "active");
+    assert.equal(clearBounceRes.json?.data?.bounceReason, "");
+    assert.equal(clearBounceRes.json?.data?.bouncedAt, null);
 
     const updateEmptyRes = await invokeApp({
       method: "PUT",

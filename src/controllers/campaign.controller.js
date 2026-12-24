@@ -241,6 +241,11 @@ const serializeLead = (lead) => {
     unsubscribed: Boolean(lead.unsubscribed),
     unsubscribedAt: lead.unsubscribedAt || null,
     unsubscribeReason: trimString(lead.unsubscribeReason),
+    bounced: Boolean(lead.bounced),
+    bouncedAt: lead.bouncedAt || null,
+    bounceReason: trimString(lead.bounceReason),
+    bounceStatus: trimString(lead.bounceStatus),
+    emailStatus: trimString(lead.emailStatus) || (lead.bounced ? "bounced" : "active"),
     createdAt: lead.createdAt || null,
   };
 };
@@ -294,7 +299,11 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
 
   const [workspaceLeads, websiteLeads, partners] = await Promise.all([
     CampaignLead.find(tenantFilter)
-      .select("name email businessName source groups website phone location category unsubscribed unsubscribedAt unsubscribeReason createdAt")
+      .select(
+        "name email businessName source groups website phone location category " +
+        "unsubscribed unsubscribedAt unsubscribeReason " +
+        "bounced bouncedAt bounceReason bounceStatus emailStatus createdAt",
+      )
       .sort({ createdAt: -1 })
       .lean(),
     includeLegacy
@@ -326,6 +335,11 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       unsubscribed: Boolean(lead.unsubscribed),
       unsubscribedAt: lead.unsubscribedAt || null,
       unsubscribeReason: trimString(lead.unsubscribeReason),
+      bounced: Boolean(lead.bounced),
+      bouncedAt: lead.bouncedAt || null,
+      bounceReason: trimString(lead.bounceReason),
+      bounceStatus: trimString(lead.bounceStatus),
+      emailStatus: trimString(lead.emailStatus) || (lead.bounced ? "bounced" : "active"),
       createdAt: lead.createdAt ? new Date(lead.createdAt).getTime() : 0,
       createdAtIso: lead.createdAt || null,
     })),
@@ -387,6 +401,11 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       unsubscribed: Boolean(item.unsubscribed),
       unsubscribedAt: item.unsubscribedAt || null,
       unsubscribeReason: item.unsubscribeReason || "",
+      bounced: Boolean(item.bounced),
+      bouncedAt: item.bouncedAt || null,
+      bounceReason: item.bounceReason || "",
+      bounceStatus: item.bounceStatus || "",
+      emailStatus: item.emailStatus || (item.bounced ? "bounced" : "active"),
       ...(item.createdAtIso ? { createdAt: item.createdAtIso } : {}),
     });
   }
@@ -477,6 +496,39 @@ export const updateCampaignLead = asyncHandler(async (req, res) => {
     const picked = pickLeadFieldValue(req.body, field);
     if (picked.provided) {
       updates[field] = picked.value;
+    }
+  }
+  if (typeof req.body.bounced === "boolean") {
+    updates.bounced = req.body.bounced;
+    if (req.body.bounced) {
+      updates.emailStatus = "bounced";
+      updates.bounceStatus = "Bounced";
+      updates.bouncedAt = new Date();
+    } else {
+      updates.emailStatus = "active";
+      updates.bounceStatus = "";
+      updates.bounceReason = "";
+      updates.bouncedAt = null;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(req.body, "emailStatus") && req.body.emailStatus !== undefined) {
+    updates.emailStatus = trimString(req.body.emailStatus) || (updates.bounced ? "bounced" : "active");
+  }
+  if (Object.prototype.hasOwnProperty.call(req.body, "bounceReason") && req.body.bounceReason !== undefined) {
+    updates.bounceReason = trimString(req.body.bounceReason);
+  }
+  if (Object.prototype.hasOwnProperty.call(req.body, "bounceStatus") && req.body.bounceStatus !== undefined) {
+    updates.bounceStatus = trimString(req.body.bounceStatus);
+  }
+  if (Object.prototype.hasOwnProperty.call(req.body, "bouncedAt") && req.body.bouncedAt !== undefined) {
+    if (!req.body.bouncedAt) {
+      updates.bouncedAt = null;
+    } else {
+      const parsedBouncedAt = new Date(req.body.bouncedAt);
+      if (Number.isNaN(parsedBouncedAt.getTime())) {
+        throw new ApiError(400, "Invalid bouncedAt date");
+      }
+      updates.bouncedAt = parsedBouncedAt;
     }
   }
 

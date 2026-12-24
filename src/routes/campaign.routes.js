@@ -113,12 +113,45 @@ const createLeadValidation = [
   ...optionalLeadDetailsValidation,
 ];
 
+const optionalBounceValidation = [
+  body("bounced")
+    .optional()
+    .isBoolean()
+    .withMessage("bounced must be a boolean"),
+  body("emailStatus")
+    .optional({ nullable: true })
+    .isString()
+    .withMessage("emailStatus must be a string")
+    .trim()
+    .isLength({ max: 40 })
+    .withMessage("emailStatus must be at most 40 characters"),
+  body("bounceReason")
+    .optional({ nullable: true })
+    .isString()
+    .withMessage("bounceReason must be a string")
+    .trim()
+    .isLength({ max: 500 })
+    .withMessage("bounceReason must be at most 500 characters"),
+  body("bounceStatus")
+    .optional({ nullable: true })
+    .isString()
+    .withMessage("bounceStatus must be a string")
+    .trim()
+    .isLength({ max: 60 })
+    .withMessage("bounceStatus must be at most 60 characters"),
+  body("bouncedAt")
+    .optional({ nullable: true, values: "falsy" })
+    .isISO8601()
+    .withMessage("bouncedAt must be a valid ISO date"),
+];
+
 const updateLeadValidation = [
   body("name").optional().isString().withMessage("name must be a string").trim(),
   body("businessName").optional().isString().withMessage("businessName must be a string").trim(),
   body("source").optional().isString().withMessage("source must be a string").trim(),
   ...optionalGroupsValidation,
   ...optionalLeadDetailsValidation,
+  ...optionalBounceValidation,
 ];
 
 const createGroupValidation = [

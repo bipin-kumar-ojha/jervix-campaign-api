@@ -90,6 +90,38 @@ const campaignLeadSchema = new mongoose.Schema(
       trim: true,
       default: "",
     },
+
+    bounced: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+
+    bouncedAt: {
+      type: Date,
+      default: null,
+    },
+
+    bounceReason: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: 500,
+    },
+
+    bounceStatus: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: 60,
+    },
+
+    emailStatus: {
+      type: String,
+      trim: true,
+      default: "active",
+      maxlength: 40,
+    },
   },
   {
     timestamps: true,
