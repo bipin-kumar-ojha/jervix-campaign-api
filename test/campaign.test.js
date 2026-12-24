@@ -413,6 +413,19 @@ test("Leads CRUD scopes to owner and optionally merges legacy WebsiteLead/Partne
     assert.equal(updateRes.json?.data?.location, "Pune");
     assert.equal(updateRes.json?.data?.category, "EdTech");
 
+    const patchRes = await invokeApp({
+      method: "PATCH",
+      url: "/api/v1/campaigns/leads/665200000000000000000030",
+      headers,
+      body: {
+        groups: ["Salon", "Bihar"],
+        phone: "+91 9876543210",
+      },
+    });
+    assert.equal(patchRes.status, 200);
+    assert.deepEqual(patchRes.json?.data?.groups, ["Salon", "Bihar"]);
+    assert.equal(patchRes.json?.data?.phone, "+91 9876543210");
+
     const updateEmptyRes = await invokeApp({
       method: "PUT",
       url: "/api/v1/campaigns/leads/665200000000000000000030",

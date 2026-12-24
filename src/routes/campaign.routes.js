@@ -189,6 +189,7 @@ router.use(authMiddleware);
 router.get("/leads", getCampaignLeads);
 router.post("/leads", createLeadValidation, validateRequest, createCampaignLead);
 router.put("/leads/:id", idParamValidation, updateLeadValidation, validateRequest, updateCampaignLead);
+router.patch("/leads/:id", idParamValidation, updateLeadValidation, validateRequest, updateCampaignLead);
 router.delete("/leads/:id", idParamValidation, validateRequest, deleteCampaignLead);
 
 router.get("/groups", getContactGroups);
