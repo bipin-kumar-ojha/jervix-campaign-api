@@ -44,6 +44,31 @@ const parseBoolean = (value, fallback = false) => {
   return String(value).trim().toLowerCase() === "true";
 };
 
+const DEFAULT_PUBLIC_FRONTEND_ORIGIN = "https://mail.jervix.com";
+const LOCALHOST_ORIGIN_REGEX = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i;
+
+const sanitizePublicOrigin = (rawValue, varName) => {
+  const cleaned = String(rawValue || "").trim().replace(/\/+$/, "");
+  if (!cleaned) return DEFAULT_PUBLIC_FRONTEND_ORIGIN;
+  if (process.env.NODE_ENV === "production" && LOCALHOST_ORIGIN_REGEX.test(cleaned)) {
+    console.warn(
+      `⚠️  ${varName} is set to localhost ("${cleaned}") in production; falling back to ${DEFAULT_PUBLIC_FRONTEND_ORIGIN}.`,
+    );
+    return DEFAULT_PUBLIC_FRONTEND_ORIGIN;
+  }
+  return cleaned;
+};
+
+const resolvedFrontendOrigin = sanitizePublicOrigin(
+  process.env.FRONTEND_ORIGIN || process.env.FRONTEND_URL || DEFAULT_PUBLIC_FRONTEND_ORIGIN,
+  "FRONTEND_ORIGIN/FRONTEND_URL",
+);
+
+const resolvedUnsubscribeBaseUrl = sanitizePublicOrigin(
+  process.env.UNSUBSCRIBE_BASE_URL || resolvedFrontendOrigin,
+  "UNSUBSCRIBE_BASE_URL",
+);
+
 export const env = {
   nodeEnv: process.env.NODE_ENV,
   port: Number.parseInt(process.env.PORT, 10) || 4000,
@@ -83,12 +108,7 @@ export const env = {
     .trim()
     .toLowerCase(),
 
-  frontendOrigin: (
-    process.env.FRONTEND_ORIGIN
-    || process.env.FRONTEND_URL
-    || "http://localhost:5173"
-  )
-    .trim()
-    .replace(/\/+$/, ""),
+  frontendOrigin: resolvedFrontendOrigin,
+  unsubscribeBaseUrl: resolvedUnsubscribeBaseUrl,
   unsubscribeSecret: (process.env.UNSUBSCRIBE_SECRET || process.env.JWT_SECRET).trim(),
 };

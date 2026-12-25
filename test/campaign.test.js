@@ -27,7 +27,7 @@ const { EmailCampaign, CAMPAIGN_STATUSES, CAMPAIGN_RECIPIENT_STATUSES } = await 
   "../src/models/emailCampaign.model.js"
 );
 const { applyMergeTags } = await import("../src/controllers/campaign.controller.js");
-const { createUnsubscribeToken, verifyUnsubscribeToken } = await import(
+const { buildUnsubscribeUrl, createUnsubscribeToken, verifyUnsubscribeToken } = await import(
   "../src/utils/unsubscribe.util.js"
 );
 
@@ -939,11 +939,18 @@ test("POST /api/campaigns/send handles >10kb payload, dedupes, skips unsubscribe
     const aliceBody = sentBodies.find((b) => b.to[0].email === "alice@acme.com");
     assert.ok(aliceBody);
     assert.equal(sentBodies.some((b) => b.to[0].email === "unsub@acme.com"), false);
-    assert.match(aliceBody.htmlContent, /\/unsubscribe\?email=alice%40acme\.com/);
+    assert.match(
+      aliceBody.htmlContent,
+      /https:\/\/mail\.jervix\.com\/unsubscribe\?email=alice%40acme\.com/,
+    );
     assert.match(aliceBody.htmlContent, /token=/);
     assert.match(aliceBody.htmlContent, /campaignId=665200000000000000000201/);
     assert.equal(aliceBody.htmlContent.includes("{{unsubscribe_url}}"), false);
-    assert.match(aliceBody.headers?.["List-Unsubscribe"] || "", /^<http.*\/unsubscribe\?email=alice%40acme\.com.*>$/);
+    assert.equal(aliceBody.htmlContent.includes("localhost"), false);
+    assert.match(
+      aliceBody.headers?.["List-Unsubscribe"] || "",
+      /^<https:\/\/mail\.jervix\.com\/unsubscribe\?email=alice%40acme\.com.*>$/,
+    );
     assert.equal(aliceBody.headers?.["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click");
   } finally {
     restoreUser();
@@ -954,6 +961,52 @@ test("POST /api/campaigns/send handles >10kb payload, dedupes, skips unsubscribe
     if (prevBrevoKey !== undefined) process.env.BREVO_API_KEY = prevBrevoKey;
     if (prevSmtpHost !== undefined) process.env.SMTP_HOST = prevSmtpHost;
     if (prevMailHost !== undefined) process.env.MAIL_HOST = prevMailHost;
+  }
+});
+
+test("buildUnsubscribeUrl defaults to https://mail.jervix.com and refuses localhost in production", () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevOrigin = process.env.FRONTEND_ORIGIN;
+  const prevUrl = process.env.FRONTEND_URL;
+  const prevUnsub = process.env.UNSUBSCRIBE_BASE_URL;
+
+  try {
+    delete process.env.FRONTEND_ORIGIN;
+    delete process.env.FRONTEND_URL;
+    delete process.env.UNSUBSCRIBE_BASE_URL;
+    process.env.NODE_ENV = "test";
+
+    const fallbackUrl = buildUnsubscribeUrl({
+      email: "User@Example.com",
+      token: "tok.sig",
+      campaignId: "camp123",
+    });
+    assert.equal(
+      fallbackUrl,
+      "https://mail.jervix.com/unsubscribe?email=user%40example.com&token=tok.sig&campaignId=camp123",
+    );
+
+    process.env.NODE_ENV = "production";
+    process.env.FRONTEND_ORIGIN = "http://localhost:5173";
+    process.env.UNSUBSCRIBE_BASE_URL = "http://localhost:4173";
+    const prodSafeUrl = buildUnsubscribeUrl({
+      email: "alice@acme.com",
+      token: "tok.sig",
+      campaignId: "camp123",
+    });
+    assert.equal(
+      prodSafeUrl,
+      "https://mail.jervix.com/unsubscribe?email=alice%40acme.com&token=tok.sig&campaignId=camp123",
+    );
+    assert.equal(prodSafeUrl.includes("localhost"), false);
+  } finally {
+    process.env.NODE_ENV = prevNodeEnv;
+    if (prevOrigin !== undefined) process.env.FRONTEND_ORIGIN = prevOrigin;
+    else delete process.env.FRONTEND_ORIGIN;
+    if (prevUrl !== undefined) process.env.FRONTEND_URL = prevUrl;
+    else delete process.env.FRONTEND_URL;
+    if (prevUnsub !== undefined) process.env.UNSUBSCRIBE_BASE_URL = prevUnsub;
+    else delete process.env.UNSUBSCRIBE_BASE_URL;
   }
 });
 

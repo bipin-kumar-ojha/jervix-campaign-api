@@ -52,8 +52,33 @@ export const verifyUnsubscribeToken = (token) => {
   }
 };
 
+const DEFAULT_UNSUBSCRIBE_BASE_URL = "https://mail.jervix.com";
+const LOCALHOST_ORIGIN_REGEX = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i;
+
+export const resolveUnsubscribeBaseUrl = () => {
+  const candidate = String(
+    process.env.UNSUBSCRIBE_BASE_URL
+    || process.env.FRONTEND_ORIGIN
+    || process.env.FRONTEND_URL
+    || env.unsubscribeBaseUrl
+    || env.frontendOrigin
+    || DEFAULT_UNSUBSCRIBE_BASE_URL,
+  )
+    .trim()
+    .replace(/\/+$/, "");
+
+  if (!candidate) return DEFAULT_UNSUBSCRIBE_BASE_URL;
+  if (process.env.NODE_ENV === "production" && LOCALHOST_ORIGIN_REGEX.test(candidate)) {
+    console.warn(
+      `⚠️  Refusing localhost unsubscribe URL ("${candidate}") in production; using ${DEFAULT_UNSUBSCRIBE_BASE_URL}.`,
+    );
+    return DEFAULT_UNSUBSCRIBE_BASE_URL;
+  }
+  return candidate;
+};
+
 export const buildUnsubscribeUrl = ({ email, token, campaignId } = {}) => {
-  const origin = env.frontendOrigin;
+  const origin = resolveUnsubscribeBaseUrl();
   const params = new URLSearchParams();
   if (email) params.set("email", String(email).trim().toLowerCase());
   if (token) params.set("token", String(token));
