@@ -75,11 +75,12 @@ All auth endpoints support both `Authorization: Bearer <token>` and HTTP-only co
 - `GET /groups` — List workspace contact groups
 - `POST /groups` — Create contact group (`name`, optional `description`)
 - `DELETE /groups/:id` — Delete contact group and remove it from matching contacts
-- `GET /templates` — List templates (auto-seeds default promo template if empty)
-- `GET /templates/:id` — Get single template
-- `POST /templates` — Create template (`name`, `subject`, `htmlContent`)
-- `PUT /templates/:id` — Update template
-- `DELETE /templates/:id` — Delete template (protects `isDefault: true`)
+- `GET /templates` — Super Admin sees all templates (with populated `assignedTo`); regular users see only `isDefault`, `assignToAll`, or templates assigned to them.
+- `GET /templates/:id` — Super Admin sees any template; regular users get `403` for unassigned private templates.
+- `POST /templates` — **Super Admin only (`info@jervix.com`)**: create template (`name`, `subject`, `htmlContent`, optional `assignToAll`, `assignedTo`).
+- `PUT /templates/:id` — **Super Admin only (`info@jervix.com`)**: update template (and optionally `assignToAll` / `assignedTo`).
+- `PUT /templates/:id/assign` — **Super Admin only (`info@jervix.com`)**: assign template to specific users (`{ assignedTo: [...] }`) or globally (`{ assignToAll: true }`).
+- `DELETE /templates/:id` — **Super Admin only (`info@jervix.com`)**: delete template (protects `isDefault: true`).
 - `POST /validate-emails` — Pre-check recipient emails (syntax + cached DNS/MX lookup) and return `{ success, summary, valid, invalid }` before sending
 - `POST /test` — Send test email with sample merge tags (`Rohan Verma`, `FinScale Labs`, sample `{{unsubscribe_url}}`) and `List-Unsubscribe` header
 - `POST /send` — Send campaign (concurrency `3` default to avoid Brevo `429`s, pacing delay, skips `unsubscribed: true`, `bounced: true`, and dead/no-MX domains automatically, merges per-recipient `{{unsubscribe_url}}`, sends `List-Unsubscribe` / `List-Unsubscribe-Post` headers, flushes progress every 10 sends, 2 MB JSON limit)

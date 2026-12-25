@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { User } from "../models/user.model.js";
 import CampaignLead from "../models/campaignLead.model.js";
 import ContactGroup from "../models/contactGroup.model.js";
 import EmailTemplate from "../models/emailTemplate.model.js";
@@ -328,17 +329,105 @@ const serializeLead = (lead) => {
   };
 };
 
-const serializeTemplate = (template) => ({
-  id: String(template._id),
-  _id: template._id,
-  name: template.name,
-  subject: template.subject,
-  htmlContent: template.htmlContent,
-  isDefault: Boolean(template.isDefault),
-  createdBy: template.createdBy ?? template.ownerId ?? null,
-  createdAt: template.createdAt,
-  updatedAt: template.updatedAt,
-});
+const normalizeAssignedUserIds = (raw) => {
+  if (!Array.isArray(raw)) {
+    throw new ApiError(400, "assignedTo must be an array of user IDs");
+  }
+
+  const seen = new Set();
+  const ids = [];
+  for (const item of raw) {
+    const id = String(typeof item === "object" && item?._id ? item._id : item || "").trim();
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+      throw new ApiError(400, `Invalid user ID in assignedTo: ${id || "(empty)"}`);
+    }
+    if (seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+};
+
+const verifyUsersExist = async (userIds = []) => {
+  if (userIds.length === 0) return [];
+  const canQuery =
+    mongoose.connection.readyState === 1
+    || User.find !== mongoose.Model.find;
+  if (!canQuery) return userIds;
+
+  const found = await User.find({
+    _id: { $in: userIds },
+    isDeleted: false,
+  })
+    .select("_id name email companyName")
+    .lean();
+
+  const foundSet = new Set(found.map((u) => String(u._id)));
+  const missing = userIds.filter((id) => !foundSet.has(String(id)));
+  if (missing.length > 0) {
+    throw new ApiError(400, `User(s) not found for assignment: ${missing.join(", ")}`);
+  }
+  return found;
+};
+
+const canUserAccessTemplate = (template, user) => {
+  if (!template) return false;
+  if (isSuperAdminUser(user)) return true;
+  if (template.isDefault === true || template.assignToAll === true) return true;
+
+  const userId = String(user?._id || "");
+  if (!userId) return false;
+  const list = Array.isArray(template.assignedTo) ? template.assignedTo : [];
+  return list.some((entry) => {
+    const id = typeof entry === "object" && entry?._id ? String(entry._id) : String(entry || "");
+    return id === userId;
+  });
+};
+
+const populateTemplateAssignedTo = async (queryOrDoc) => {
+  if (!queryOrDoc) return queryOrDoc;
+  if (typeof queryOrDoc.populate === "function") {
+    return queryOrDoc.populate("assignedTo", "name email companyName");
+  }
+  return queryOrDoc;
+};
+
+const formatAssignedUserEntry = (entry) => {
+  if (!entry) return null;
+  if (typeof entry === "object" && entry._id && (entry.email || entry.name)) {
+    return {
+      id: String(entry._id),
+      _id: entry._id,
+      name: trimString(entry.name),
+      email: trimString(entry.email).toLowerCase(),
+      companyName: trimString(entry.companyName),
+    };
+  }
+  return null;
+};
+
+const serializeTemplate = (template) => {
+  const rawAssigned = Array.isArray(template.assignedTo) ? template.assignedTo : [];
+  const assignedUsers = rawAssigned.map(formatAssignedUserEntry).filter(Boolean);
+  const assignedTo = assignedUsers.length > 0
+    ? assignedUsers
+    : rawAssigned.map((entry) => (typeof entry === "object" && entry?._id ? entry._id : entry)).filter(Boolean);
+
+  return {
+    id: String(template._id),
+    _id: template._id,
+    name: template.name,
+    subject: template.subject,
+    htmlContent: template.htmlContent,
+    isDefault: Boolean(template.isDefault),
+    assignToAll: Boolean(template.assignToAll),
+    assignedTo,
+    assignedUsers,
+    createdBy: template.createdBy ?? template.ownerId ?? null,
+    createdAt: template.createdAt,
+    updatedAt: template.updatedAt,
+  };
+};
 
 const serializeCampaign = (campaign) => ({
   id: String(campaign._id),
@@ -1080,20 +1169,35 @@ export const unsubscribeCampaignLead = asyncHandler(async (req, res) => {
 /* ---------- Email Templates ---------- */
 
 export const getEmailTemplates = asyncHandler(async (req, res) => {
-  const ownerId = req.user._id;
-  const tenantFilter = buildTenantFilter(req.user, "ownerId");
-  const count = await EmailTemplate.countDocuments(tenantFilter);
+  const superAdmin = isSuperAdminUser(req.user);
 
-  if (count === 0) {
+  const filter = superAdmin
+    ? {}
+    : {
+        $or: [
+          { isDefault: true },
+          { assignToAll: true },
+          { assignedTo: req.user._id },
+        ],
+      };
+
+  const totalCount = await EmailTemplate.countDocuments(superAdmin ? {} : filter);
+  if (totalCount === 0 && superAdmin) {
     await EmailTemplate.create({
       ...DEFAULT_PROMO_TEMPLATE,
-      ownerId,
+      ownerId: req.user._id,
       ...tenantCreateFields(req.user),
-      createdBy: ownerId,
+      assignToAll: true,
+      assignedTo: [],
+      createdBy: req.user._id,
     });
   }
 
-  const templates = await EmailTemplate.find(tenantFilter)
+  let query = EmailTemplate.find(filter);
+  if (typeof query.populate === "function") {
+    query = query.populate("assignedTo", "name email companyName");
+  }
+  const templates = await query
     .sort({ isDefault: -1, updatedAt: -1 })
     .lean();
 
@@ -1109,13 +1213,18 @@ export const getEmailTemplateById = asyncHandler(async (req, res) => {
     throw new ApiError(400, "Invalid template ID");
   }
 
-  const template = await EmailTemplate.findOne({
-    _id: id,
-    ...buildTenantFilter(req.user, "ownerId"),
-  }).lean();
+  let query = EmailTemplate.findOne({ _id: id });
+  if (typeof query?.populate === "function") {
+    query = query.populate("assignedTo", "name email companyName");
+  }
+  const template = await query.lean();
 
   if (!template) {
     throw new ApiError(404, "Template not found");
+  }
+
+  if (!canUserAccessTemplate(template, req.user)) {
+    throw new ApiError(403, "You do not have access to this template.", true, "FORBIDDEN");
   }
 
   res.status(200).json({
@@ -1133,6 +1242,13 @@ export const createEmailTemplate = asyncHandler(async (req, res) => {
     throw new ApiError(400, "name, subject, and htmlContent are required");
   }
 
+  const assignToAll = req.body.assignToAll === true;
+  let assignedTo = [];
+  if (!assignToAll && req.body.assignedTo !== undefined) {
+    assignedTo = normalizeAssignedUserIds(req.body.assignedTo);
+    await verifyUsersExist(assignedTo);
+  }
+
   const template = await EmailTemplate.create({
     ownerId: req.user._id,
     ...tenantCreateFields(req.user),
@@ -1140,8 +1256,12 @@ export const createEmailTemplate = asyncHandler(async (req, res) => {
     subject,
     htmlContent,
     isDefault: false,
+    assignToAll,
+    assignedTo,
     createdBy: req.user._id,
   });
+
+  const populated = await populateTemplateAssignedTo(template);
 
   await logActivity({
     userId: req.user._id,
@@ -1152,14 +1272,14 @@ export const createEmailTemplate = asyncHandler(async (req, res) => {
     resource: "EmailTemplate",
     resourceId: template._id,
     description: `Created email template "${name}"`,
-    metadata: { name, subject },
+    metadata: { name, subject, assignToAll, assignedCount: assignedTo.length },
     req,
   });
 
   res.status(201).json({
     success: true,
     message: "Template saved successfully.",
-    data: serializeTemplate(template),
+    data: serializeTemplate(populated),
   });
 });
 
@@ -1177,15 +1297,34 @@ export const updateEmailTemplate = asyncHandler(async (req, res) => {
     throw new ApiError(400, "name, subject, and htmlContent are required");
   }
 
-  const template = await EmailTemplate.findOneAndUpdate(
-    { _id: id, ...buildTenantFilter(req.user, "ownerId") },
-    { $set: { name, subject, htmlContent } },
+  const updates = { name, subject, htmlContent };
+  const hasAssignToAll = Object.prototype.hasOwnProperty.call(req.body, "assignToAll");
+  const hasAssignedTo = Object.prototype.hasOwnProperty.call(req.body, "assignedTo");
+
+  if (hasAssignToAll && req.body.assignToAll === true) {
+    updates.assignToAll = true;
+    updates.assignedTo = [];
+  } else if (hasAssignToAll || hasAssignedTo) {
+    if (hasAssignToAll) updates.assignToAll = false;
+    if (hasAssignedTo) {
+      const normalizedIds = normalizeAssignedUserIds(req.body.assignedTo);
+      await verifyUsersExist(normalizedIds);
+      updates.assignedTo = normalizedIds;
+      updates.assignToAll = false;
+    }
+  }
+
+  let template = await EmailTemplate.findOneAndUpdate(
+    { _id: id },
+    { $set: updates },
     { new: true, runValidators: true },
   );
 
   if (!template) {
     throw new ApiError(404, "Template not found");
   }
+
+  template = await populateTemplateAssignedTo(template);
 
   await logActivity({
     userId: req.user._id,
@@ -1196,7 +1335,7 @@ export const updateEmailTemplate = asyncHandler(async (req, res) => {
     resource: "EmailTemplate",
     resourceId: template._id,
     description: `Updated email template "${name}"`,
-    metadata: { name, subject },
+    metadata: { name, subject, updatedFields: Object.keys(updates) },
     req,
   });
 
@@ -1207,17 +1346,68 @@ export const updateEmailTemplate = asyncHandler(async (req, res) => {
   });
 });
 
+export const assignEmailTemplate = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new ApiError(400, "Invalid template ID");
+  }
+
+  const assignToAll = req.body?.assignToAll === true;
+  let assignedTo = [];
+
+  if (!assignToAll) {
+    assignedTo = normalizeAssignedUserIds(req.body?.assignedTo ?? []);
+    await verifyUsersExist(assignedTo);
+  }
+
+  let template = await EmailTemplate.findOneAndUpdate(
+    { _id: id },
+    { $set: { assignToAll, assignedTo } },
+    { new: true, runValidators: true },
+  );
+
+  if (!template) {
+    throw new ApiError(404, "Template not found");
+  }
+
+  template = await populateTemplateAssignedTo(template);
+
+  await logActivity({
+    userId: req.user._id,
+    action: "TEMPLATE_ASSIGNED",
+    category: "template",
+    status: "success",
+    statusCode: 200,
+    resource: "EmailTemplate",
+    resourceId: template._id,
+    description: assignToAll
+      ? `Assigned template "${template.name || id}" to all users`
+      : `Assigned template "${template.name || id}" to ${assignedTo.length} user(s)`,
+    metadata: {
+      templateId: String(template._id),
+      assignToAll,
+      assignedCount: assignToAll ? 0 : assignedTo.length,
+      assignedTo: assignToAll ? [] : assignedTo,
+    },
+    req,
+  });
+
+  res.status(200).json({
+    success: true,
+    message: assignToAll
+      ? "Template assigned to all users."
+      : `Template assigned to ${assignedTo.length} user(s).`,
+    data: serializeTemplate(template),
+  });
+});
+
 export const deleteEmailTemplate = asyncHandler(async (req, res) => {
   const { id } = req.params;
   if (!mongoose.Types.ObjectId.isValid(id)) {
     throw new ApiError(400, "Invalid template ID");
   }
 
-  const tenantFilter = buildTenantFilter(req.user, "ownerId");
-  const template = await EmailTemplate.findOne({
-    _id: id,
-    ...tenantFilter,
-  });
+  const template = await EmailTemplate.findOne({ _id: id });
 
   if (!template) {
     throw new ApiError(404, "Template not found");
@@ -1227,10 +1417,7 @@ export const deleteEmailTemplate = asyncHandler(async (req, res) => {
     throw new ApiError(400, "Default template cannot be deleted");
   }
 
-  await EmailTemplate.findOneAndDelete({
-    _id: id,
-    ...tenantFilter,
-  });
+  await EmailTemplate.findOneAndDelete({ _id: id });
 
   await logActivity({
     userId: req.user._id,

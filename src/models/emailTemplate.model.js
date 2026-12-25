@@ -38,6 +38,23 @@ const emailTemplateSchema = new mongoose.Schema(
       default: false,
     },
 
+    assignedTo: {
+      type: [
+        {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "User",
+        },
+      ],
+      default: [],
+      index: true,
+    },
+
+    assignToAll: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
@@ -51,6 +68,7 @@ const emailTemplateSchema = new mongoose.Schema(
 
 emailTemplateSchema.index({ ownerId: 1, isDefault: -1, updatedAt: -1 });
 emailTemplateSchema.index({ organizationId: 1, isDefault: -1, updatedAt: -1 });
+emailTemplateSchema.index({ assignToAll: 1, isDefault: -1, updatedAt: -1 });
 
 export const EmailTemplate = mongoose.model("EmailTemplate", emailTemplateSchema);
 export default EmailTemplate;

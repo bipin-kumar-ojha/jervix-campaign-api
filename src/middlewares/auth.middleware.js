@@ -159,6 +159,25 @@ export const requireSuperAdmin = (req, res, next) => {
   return next();
 };
 
+export const requireSuperAdminTemplateManager = (req, res, next) => {
+  const email = String(req.user?.email || "").trim().toLowerCase();
+  if (req.user?.isSuperAdmin !== true || email !== env.superAdminEmail) {
+    logActivity({
+      action: "AUTH_FORBIDDEN_SUPERADMIN",
+      category: "template",
+      status: "blocked",
+      resource: "EmailTemplate",
+      statusCode: 403,
+      description: `Non-superadmin user ${email || "unknown"} attempted to manage email templates`,
+      req,
+    }).catch(() => null);
+    return next(
+      new ApiError(403, "Only Super Admin can manage email templates.", true, "FORBIDDEN"),
+    );
+  }
+  return next();
+};
+
 export const requireActiveSubscription = (req, res, next) => {
   const email = String(req.user?.email || "").trim().toLowerCase();
   if (req.user?.isSuperAdmin === true && email === env.superAdminEmail) {

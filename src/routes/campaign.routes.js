@@ -1,8 +1,13 @@
 import express from "express";
 import { body, param } from "express-validator";
-import { authMiddleware, requireActiveSubscription } from "../middlewares/auth.middleware.js";
+import {
+  authMiddleware,
+  requireActiveSubscription,
+  requireSuperAdminTemplateManager,
+} from "../middlewares/auth.middleware.js";
 import { validateRequest } from "../middlewares/validateRequest.js";
 import {
+  assignEmailTemplate,
   createCampaignLead,
   createContactGroup,
   createEmailTemplate,
@@ -244,9 +249,10 @@ router.delete("/groups/:id", idParamValidation, validateRequest, deleteContactGr
 
 router.get("/templates", getEmailTemplates);
 router.get("/templates/:id", idParamValidation, validateRequest, getEmailTemplateById);
-router.post("/templates", templateBodyValidation, validateRequest, createEmailTemplate);
-router.put("/templates/:id", idParamValidation, templateBodyValidation, validateRequest, updateEmailTemplate);
-router.delete("/templates/:id", idParamValidation, validateRequest, deleteEmailTemplate);
+router.post("/templates", requireSuperAdminTemplateManager, templateBodyValidation, validateRequest, createEmailTemplate);
+router.put("/templates/:id", requireSuperAdminTemplateManager, idParamValidation, templateBodyValidation, validateRequest, updateEmailTemplate);
+router.put("/templates/:id/assign", requireSuperAdminTemplateManager, idParamValidation, validateRequest, assignEmailTemplate);
+router.delete("/templates/:id", requireSuperAdminTemplateManager, idParamValidation, validateRequest, deleteEmailTemplate);
 
 const validateEmailsValidation = [
   body().custom((payload = {}) => {

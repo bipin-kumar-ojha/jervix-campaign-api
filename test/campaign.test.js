@@ -594,9 +594,17 @@ test("GET/POST/DELETE /api/v1/campaigns/groups manage groups and remove deleted 
   }
 });
 
-test("Templates CRUD handles seeding, getById, update, and default protection", async () => {
-  const restoreUser = mockUserFindOne(sampleUser);
+test("Templates CRUD restricts write/assign to Super Admin and scopes reads for regular users", async () => {
+  const superAdmin = {
+    ...sampleUser,
+    _id: "665200000000000000009001",
+    email: "info@jervix.com",
+    role: "admin",
+    isSuperAdmin: true,
+  };
+  const assignedUserId = "665200000000000000009055";
   const originals = {
+    userFind: User.find,
     countDocuments: EmailTemplate.countDocuments,
     create: EmailTemplate.create,
     find: EmailTemplate.find,
@@ -606,6 +614,23 @@ test("Templates CRUD handles seeding, getById, update, and default protection", 
   };
 
   let seededDoc = null;
+  let lastFindFilter = null;
+  const privateTemplate = {
+    _id: "665200000000000000000102",
+    name: "Custom",
+    subject: "S",
+    htmlContent: "<p>H</p>",
+    isDefault: false,
+    assignToAll: false,
+    assignedTo: [{ _id: assignedUserId, name: "Assigned", email: "a@client.com", companyName: "Client A" }],
+  };
+
+  User.find = () => ({
+    select() { return this; },
+    async lean() {
+      return [{ _id: assignedUserId, name: "Assigned", email: "a@client.com", companyName: "Client A" }];
+    },
+  });
   EmailTemplate.countDocuments = async () => 0;
   EmailTemplate.create = async (payload) => {
     const created = {
@@ -615,34 +640,77 @@ test("Templates CRUD handles seeding, getById, update, and default protection", 
     if (payload.isDefault) seededDoc = created;
     return created;
   };
-  EmailTemplate.find = () => ({
-    sort() { return this; },
-    async lean() { return seededDoc ? [seededDoc] : []; },
-  });
+  EmailTemplate.find = (filter) => {
+    lastFindFilter = filter;
+    return {
+      populate() { return this; },
+      sort() { return this; },
+      async lean() { return seededDoc ? [seededDoc] : []; },
+    };
+  };
   EmailTemplate.findOne = (filter) => {
     const doc = filter._id === "665200000000000000000101"
-      ? { _id: filter._id, name: "Default", subject: "S", htmlContent: "<p>H</p>", isDefault: true }
+      ? { _id: filter._id, name: "Default", subject: "S", htmlContent: "<p>H</p>", isDefault: true, assignToAll: true, assignedTo: [] }
       : filter._id === "665200000000000000000102"
-        ? { _id: filter._id, name: "Custom", subject: "S", htmlContent: "<p>H</p>", isDefault: false }
+        ? privateTemplate
         : null;
     return {
+      populate() { return this; },
       async lean() { return doc; },
       then(resolve, reject) { return Promise.resolve(doc).then(resolve, reject); },
     };
   };
   EmailTemplate.findOneAndUpdate = async (filter, update) =>
     filter._id === "665200000000000000000102"
-      ? { _id: filter._id, ...update.$set, isDefault: false }
+      ? { _id: filter._id, name: "Custom", subject: "S", htmlContent: "<p>H</p>", ...update.$set, isDefault: false }
       : null;
   EmailTemplate.findOneAndDelete = async (filter) =>
     filter._id === "665200000000000000000102" ? { _id: filter._id } : null;
 
+  // 1. Regular user: read-scoped & blocked from create/update/delete/assign
+  let restoreUser = mockUserFindOne(sampleUser);
   try {
-    const token = signAccessToken(sampleUser._id, 0);
-    const headers = { Authorization: `Bearer ${token}` };
+    const userHeaders = { Authorization: `Bearer ${signAccessToken(sampleUser._id, 0)}` };
+
+    const userList = await invokeApp({ method: "GET", url: "/api/v1/campaigns/templates", headers: userHeaders });
+    assert.equal(userList.status, 200);
+    assert.ok(Array.isArray(lastFindFilter?.$or));
+
+    const blockedSingle = await invokeApp({
+      method: "GET",
+      url: "/api/v1/campaigns/templates/665200000000000000000102",
+      headers: userHeaders,
+    });
+    assert.equal(blockedSingle.status, 403);
+    assert.equal(blockedSingle.json?.code, "FORBIDDEN");
+
+    const allowedDefault = await invokeApp({
+      method: "GET",
+      url: "/api/v1/campaigns/templates/665200000000000000000101",
+      headers: userHeaders,
+    });
+    assert.equal(allowedDefault.status, 200);
+
+    for (const req of [
+      { method: "POST", url: "/api/v1/campaigns/templates", body: { name: "N", subject: "S", htmlContent: "<p>H</p>" } },
+      { method: "PUT", url: "/api/v1/campaigns/templates/665200000000000000000102", body: { name: "N", subject: "S", htmlContent: "<p>H</p>" } },
+      { method: "PUT", url: "/api/v1/campaigns/templates/665200000000000000000102/assign", body: { assignToAll: true } },
+      { method: "DELETE", url: "/api/v1/campaigns/templates/665200000000000000000102" },
+    ]) {
+      const denied = await invokeApp({ ...req, headers: userHeaders });
+      assert.equal(denied.status, 403);
+      assert.equal(denied.json?.code, "FORBIDDEN");
+      assert.equal(denied.json?.message, "Only Super Admin can manage email templates.");
+    }
+    restoreUser();
+
+    // 2. Super Admin: full CRUD + assignment + default delete protection
+    restoreUser = mockUserFindOne(superAdmin);
+    const headers = { Authorization: `Bearer ${signAccessToken(superAdmin._id, 0)}` };
 
     const getRes = await invokeApp({ method: "GET", url: "/api/v1/campaigns/templates", headers });
     assert.equal(getRes.status, 200);
+    assert.deepEqual(lastFindFilter, {});
     assert.equal(getRes.json?.data?.[0]?.isDefault, true);
 
     const singleRes = await invokeApp({
@@ -651,16 +719,22 @@ test("Templates CRUD handles seeding, getById, update, and default protection", 
       headers,
     });
     assert.equal(singleRes.status, 200);
-    assert.equal(singleRes.json?.data?.id, "665200000000000000000102");
+    assert.equal(singleRes.json?.data?.assignedUsers?.[0]?.email, "a@client.com");
 
     const createRes = await invokeApp({
       method: "POST",
       url: "/api/v1/campaigns/templates",
       headers,
-      body: { name: "Q1 Follow-up", subject: "Hi {{name}}", htmlContent: "<p>Hello</p>" },
+      body: {
+        name: "Q1 Follow-up",
+        subject: "Hi {{name}}",
+        htmlContent: "<p>Hello</p>",
+        assignedTo: [assignedUserId, assignedUserId],
+      },
     });
     assert.equal(createRes.status, 201);
-    assert.equal(createRes.json?.data?.createdBy, sampleUser._id);
+    assert.equal(createRes.json?.data?.createdBy, superAdmin._id);
+    assert.deepEqual(createRes.json?.data?.assignedTo, [assignedUserId]);
 
     const updateRes = await invokeApp({
       method: "PUT",
@@ -670,6 +744,26 @@ test("Templates CRUD handles seeding, getById, update, and default protection", 
     });
     assert.equal(updateRes.status, 200);
     assert.equal(updateRes.json?.data?.name, "Q1 Updated");
+
+    const assignUsersRes = await invokeApp({
+      method: "PUT",
+      url: "/api/v1/campaigns/templates/665200000000000000000102/assign",
+      headers,
+      body: { assignedTo: [assignedUserId, assignedUserId] },
+    });
+    assert.equal(assignUsersRes.status, 200);
+    assert.equal(assignUsersRes.json?.data?.assignToAll, false);
+    assert.deepEqual(assignUsersRes.json?.data?.assignedTo, [assignedUserId]);
+
+    const assignAllRes = await invokeApp({
+      method: "PUT",
+      url: "/api/campaigns/templates/665200000000000000000102/assign",
+      headers,
+      body: { assignToAll: true },
+    });
+    assert.equal(assignAllRes.status, 200);
+    assert.equal(assignAllRes.json?.data?.assignToAll, true);
+    assert.deepEqual(assignAllRes.json?.data?.assignedTo, []);
 
     const delDefault = await invokeApp({
       method: "DELETE",
@@ -686,6 +780,7 @@ test("Templates CRUD handles seeding, getById, update, and default protection", 
     assert.equal(delOk.status, 200);
   } finally {
     restoreUser();
+    User.find = originals.userFind;
     EmailTemplate.countDocuments = originals.countDocuments;
     EmailTemplate.create = originals.create;
     EmailTemplate.find = originals.find;
