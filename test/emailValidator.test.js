@@ -23,6 +23,9 @@ const { EmailCampaign } = await import("../src/models/emailCampaign.model.js");
 const {
   checkDomainMx,
   clearMxCache,
+  isDisposableDomain,
+  isRoleAddressEmail,
+  validateEmail,
   validateEmailsBatch,
 } = await import("../src/utils/emailValidator.util.js");
 const {
@@ -369,5 +372,139 @@ test("POST /api/v1/campaigns/send skips previously bounced leads server-side wit
     EmailCampaign.create = origCampaignCreate;
     EmailCampaign.findByIdAndUpdate = origCampaignUpdate;
     globalThis.fetch = origFetch;
+  }
+});
+
+test("validateEmail enforces syntax, disposable, MX order and flags role addresses without rejecting them", async () => {
+  clearMxCache();
+  assert.equal(isDisposableDomain("mailinator.com"), true);
+  assert.equal(isDisposableDomain("yopmail.com"), true);
+  assert.equal(isDisposableDomain("gmail.com"), false);
+
+  assert.equal(isRoleAddressEmail("Info@Acme.com"), true);
+  assert.equal(isRoleAddressEmail("care+vip@acme.com"), true);
+  assert.equal(isRoleAddressEmail("noreply@acme.com"), true);
+  assert.equal(isRoleAddressEmail("rahul.sharma@acme.com"), false);
+
+  const resolver = {
+    resolveMx: async (domain) => {
+      if (domain === "real.com") return [{ exchange: "mx.real.com", priority: 10 }];
+      const err = new Error("ENOTFOUND");
+      err.code = "ENOTFOUND";
+      throw err;
+    },
+    resolve4: async () => [],
+  };
+
+  const badSyntax = await validateEmail("not-an-email", { resolver, checkMx: true });
+  assert.equal(badSyntax.valid, false);
+  assert.equal(badSyntax.reason, "invalid_syntax");
+
+  const disposable = await validateEmail("  Test@Mailinator.com ", { resolver, checkMx: true });
+  assert.equal(disposable.valid, false);
+  assert.equal(disposable.reason, "disposable_domain");
+
+  const deadMx = await validateEmail("care@dead-domain.example", { resolver, checkMx: true });
+  assert.equal(deadMx.valid, false);
+  assert.equal(deadMx.reason, "no_mx_record");
+  assert.equal(deadMx.isRoleAddress, true);
+
+  const roleOk = await validateEmail("  SALES@REAL.COM ", { resolver, checkMx: true });
+  assert.equal(roleOk.valid, true);
+  assert.equal(roleOk.email, "sales@real.com");
+  assert.equal(roleOk.isRoleAddress, true);
+});
+
+test("POST /api/v1/campaigns/leads rejects disposable domains and POST /leads/import returns full validation summary", async () => {
+  const origUserFindOne = User.findOne;
+  const origLeadFind = CampaignLead.find;
+  const origLeadFindOne = CampaignLead.findOne;
+  const origLeadInsertMany = CampaignLead.insertMany;
+
+  const unauth = await invokeApp({
+    method: "POST",
+    url: "/api/v1/campaigns/leads/import",
+    body: { leads: [{ email: "a@real.com" }] },
+  });
+  assert.equal(unauth.status, 401);
+
+  User.findOne = () => ({
+    select() { return this; },
+    lean: async () => sampleUser,
+  });
+  CampaignLead.findOne = () => ({
+    lean: async () => null,
+  });
+  CampaignLead.find = () => ({
+    select() { return this; },
+    lean: async () => [{ email: "existing@acme.com" }],
+  });
+
+  let insertedDocs = [];
+  CampaignLead.insertMany = async (docs) => {
+    insertedDocs = docs;
+    return docs.map((d, idx) => ({ _id: `66520000000000000000070${idx}`, ...d }));
+  };
+
+  try {
+    const token = signAccessToken(sampleUser._id);
+
+    const singleDisposable = await invokeApp({
+      method: "POST",
+      url: "/api/v1/campaigns/leads",
+      headers: { Authorization: `Bearer ${token}` },
+      body: { name: "Temp", email: "fake@tempmail.com" },
+    });
+    assert.equal(singleDisposable.status, 400);
+    assert.match(singleDisposable.json.message, /disposable_domain/i);
+
+    const emptyImport = await invokeApp({
+      method: "POST",
+      url: "/api/v1/campaigns/leads/import",
+      headers: { Authorization: `Bearer ${token}` },
+      body: { leads: [] },
+    });
+    assert.equal(emptyImport.status, 400);
+
+    const importRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/campaigns/leads/import",
+      headers: { Authorization: `Bearer ${token}` },
+      body: {
+        leads: [
+          { name: "Info Desk", email: "INFO@acme.com", businessName: "Acme", group: "Retail" },
+          { name: "Alice", email: "alice@acme.com", businessName: "Acme" },
+          { name: "Alice Dup", email: "  ALICE@acme.com " },
+          { name: "Bad", email: "bad-email" },
+          { name: "Throwaway", email: "x@10minutemail.com" },
+          { name: "Existing", email: "existing@acme.com" },
+        ],
+      },
+    });
+
+    assert.equal(importRes.status, 200);
+    assert.equal(importRes.json.success, true);
+    assert.equal(importRes.json.totalReceived, 6);
+    assert.equal(importRes.json.importedCount, 2);
+    assert.equal(importRes.json.rejectedCount, 4);
+    assert.equal(importRes.json.rejectedTruncated, false);
+    assert.equal(insertedDocs.length, 2);
+    assert.equal(insertedDocs[0].email, "info@acme.com");
+    assert.equal(insertedDocs[0].isRoleAddress, true);
+    assert.equal(insertedDocs[1].email, "alice@acme.com");
+    assert.equal(insertedDocs[1].isRoleAddress, false);
+
+    const reasons = importRes.json.rejectedPreview.map((r) => r.reason).sort();
+    assert.deepEqual(reasons, [
+      "already_exists",
+      "disposable_domain",
+      "duplicate_in_file",
+      "invalid_syntax",
+    ]);
+  } finally {
+    User.findOne = origUserFindOne;
+    CampaignLead.find = origLeadFind;
+    CampaignLead.findOne = origLeadFindOne;
+    CampaignLead.insertMany = origLeadInsertMany;
   }
 });

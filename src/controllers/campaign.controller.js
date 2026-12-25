@@ -24,7 +24,13 @@ import {
   syncCampaignWithBrevo,
 } from "../services/brevoEvents.service.js";
 import {
+  IMPORT_DNS_BATCH_SIZE,
+  checkDomainMx,
+  getDisposableDomainsSet,
+  isDisposableDomain,
   isMxCheckEnabled,
+  isRoleAddressEmail,
+  validateEmail,
   validateEmailsBatch,
 } from "../utils/emailValidator.util.js";
 
@@ -268,6 +274,7 @@ const serializeLead = (lead) => {
     bounceReason: trimString(lead.bounceReason),
     bounceStatus: trimString(lead.bounceStatus),
     emailStatus: trimString(lead.emailStatus) || (lead.bounced ? "bounced" : "active"),
+    isRoleAddress: Boolean(lead.isRoleAddress),
     createdAt: lead.createdAt || null,
   };
 };
@@ -324,7 +331,7 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       .select(
         "name email businessName source groups website phone location category " +
         "unsubscribed unsubscribedAt unsubscribeReason " +
-        "bounced bouncedAt bounceReason bounceStatus emailStatus createdAt",
+        "bounced bouncedAt bounceReason bounceStatus emailStatus isRoleAddress createdAt",
       )
       .sort({ createdAt: -1 })
       .lean(),
@@ -362,6 +369,7 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       bounceReason: trimString(lead.bounceReason),
       bounceStatus: trimString(lead.bounceStatus),
       emailStatus: trimString(lead.emailStatus) || (lead.bounced ? "bounced" : "active"),
+      isRoleAddress: Boolean(lead.isRoleAddress),
       createdAt: lead.createdAt ? new Date(lead.createdAt).getTime() : 0,
       createdAtIso: lead.createdAt || null,
     })),
@@ -428,6 +436,7 @@ export const getCampaignLeads = asyncHandler(async (req, res) => {
       bounceReason: item.bounceReason || "",
       bounceStatus: item.bounceStatus || "",
       emailStatus: item.emailStatus || (item.bounced ? "bounced" : "active"),
+      isRoleAddress: Boolean(item.isRoleAddress),
       ...(item.createdAtIso ? { createdAt: item.createdAtIso } : {}),
     });
   }
@@ -451,8 +460,9 @@ export const createCampaignLead = asyncHandler(async (req, res) => {
   const location = pickLeadFieldValue(req.body, "location").value;
   const category = pickLeadFieldValue(req.body, "category").value;
 
-  if (!EMAIL_REGEX.test(email)) {
-    throw new ApiError(400, "Valid email is required");
+  const emailCheck = await validateEmail(email);
+  if (!emailCheck.valid) {
+    throw new ApiError(400, `${emailCheck.detail} (${emailCheck.reason})`);
   }
 
   const existing = await CampaignLead.findOne({ ...tenantFilter, email }).lean();
@@ -472,6 +482,7 @@ export const createCampaignLead = asyncHandler(async (req, res) => {
     phone,
     location,
     category,
+    isRoleAddress: Boolean(emailCheck.isRoleAddress),
   });
 
   await logActivity({
@@ -491,6 +502,222 @@ export const createCampaignLead = asyncHandler(async (req, res) => {
     success: true,
     message: "Contact created successfully.",
     data: serializeLead(lead),
+  });
+});
+
+const REJECTED_PREVIEW_LIMIT = 200;
+
+export const importCampaignLeads = asyncHandler(async (req, res) => {
+  const ownerId = req.user._id;
+  const tenantFilter = buildTenantFilter(req.user, "ownerId");
+  const rawRows = Array.isArray(req.body.leads)
+    ? req.body.leads
+    : Array.isArray(req.body.contacts)
+      ? req.body.contacts
+      : Array.isArray(req.body.rows)
+        ? req.body.rows
+        : [];
+
+  if (rawRows.length === 0) {
+    throw new ApiError(400, "leads (or contacts / rows) must be a non-empty array");
+  }
+
+  const totalReceived = rawRows.length;
+  const rejected = [];
+  const seenInFile = new Set();
+  const disposableSet = getDisposableDomainsSet();
+  const syntaxDisposableValid = [];
+
+  // Step 1: Normalize, deduplicate within batch, syntax & disposable checks
+  for (const row of rawRows) {
+    const email = trimString(typeof row === "string" ? row : row?.email).toLowerCase();
+    const match = email.match(/^[^\s@]+@([^\s@]+\.[^\s@]+)$/);
+
+    if (!email || !match) {
+      rejected.push({
+        email: email || "",
+        reason: "invalid_syntax",
+        detail: "Invalid email syntax",
+      });
+      continue;
+    }
+
+    if (seenInFile.has(email)) {
+      rejected.push({
+        email,
+        reason: "duplicate_in_file",
+        detail: "Duplicate email within uploaded file",
+      });
+      continue;
+    }
+    seenInFile.add(email);
+
+    const domain = match[1].toLowerCase();
+    if (isDisposableDomain(domain, disposableSet)) {
+      rejected.push({
+        email,
+        reason: "disposable_domain",
+        detail: `Disposable email domain is not allowed: ${domain}`,
+      });
+      continue;
+    }
+
+    const rowObj = row && typeof row === "object" ? row : {};
+    syntaxDisposableValid.push({
+      email,
+      domain,
+      name: trimString(rowObj.name),
+      businessName: trimString(rowObj.businessName),
+      source: trimString(rowObj.source) || "CSV Import",
+      groups: normalizeGroupNames(rowObj.groups, rowObj.group),
+      website: pickLeadFieldValue(rowObj, "website").value,
+      phone: pickLeadFieldValue(rowObj, "phone").value,
+      location: pickLeadFieldValue(rowObj, "location").value,
+      category: pickLeadFieldValue(rowObj, "category").value,
+      isRoleAddress: isRoleAddressEmail(email),
+    });
+  }
+
+  // Step 2: Filter out emails that already exist in MongoDB for this tenant
+  let candidateRows = syntaxDisposableValid;
+  if (candidateRows.length > 0) {
+    const existingLeads = await CampaignLead.find({
+      ...tenantFilter,
+      email: { $in: candidateRows.map((entry) => entry.email) },
+    })
+      .select("email")
+      .lean();
+
+    const existingSet = new Set(
+      existingLeads.map((doc) => trimString(doc.email).toLowerCase()).filter(Boolean),
+    );
+
+    if (existingSet.size > 0) {
+      const filtered = [];
+      for (const entry of candidateRows) {
+        if (existingSet.has(entry.email)) {
+          rejected.push({
+            email: entry.email,
+            reason: "already_exists",
+            detail: "Contact already exists in workspace",
+          });
+        } else {
+          filtered.push(entry);
+        }
+      }
+      candidateRows = filtered;
+    }
+  }
+
+  // Step 3: Controlled parallel DNS MX lookup with per-request Map cache
+  const validDocs = [];
+  if (candidateRows.length > 0) {
+    if (isMxCheckEnabled()) {
+      const requestCache = new Map();
+      const uniqueDomains = Array.from(new Set(candidateRows.map((entry) => entry.domain)));
+
+      for (let i = 0; i < uniqueDomains.length; i += IMPORT_DNS_BATCH_SIZE) {
+        const batch = uniqueDomains.slice(i, i + IMPORT_DNS_BATCH_SIZE);
+        await Promise.all(
+          batch.map((domain) => checkDomainMx(domain, { cache: requestCache })),
+        );
+      }
+
+      for (const entry of candidateRows) {
+        const mx = requestCache.get(entry.domain);
+        if (mx && !mx.valid) {
+          rejected.push({
+            email: entry.email,
+            reason: mx.reasonCode || "no_mx_record",
+            ...(mx.dnsCode ? { dnsCode: mx.dnsCode } : {}),
+            detail: mx.reason,
+          });
+          continue;
+        }
+        validDocs.push({
+          ownerId,
+          ...tenantCreateFields(req.user),
+          name: entry.name,
+          email: entry.email,
+          businessName: entry.businessName,
+          source: entry.source,
+          groups: entry.groups,
+          website: entry.website,
+          phone: entry.phone,
+          location: entry.location,
+          category: entry.category,
+          isRoleAddress: entry.isRoleAddress,
+        });
+      }
+    } else {
+      for (const entry of candidateRows) {
+        validDocs.push({
+          ownerId,
+          ...tenantCreateFields(req.user),
+          name: entry.name,
+          email: entry.email,
+          businessName: entry.businessName,
+          source: entry.source,
+          groups: entry.groups,
+          website: entry.website,
+          phone: entry.phone,
+          location: entry.location,
+          category: entry.category,
+          isRoleAddress: entry.isRoleAddress,
+        });
+      }
+    }
+  }
+
+  // Step 4: Insert only valid leads
+  let inserted = [];
+  if (validDocs.length > 0) {
+    try {
+      inserted = await CampaignLead.insertMany(validDocs, { ordered: false });
+    } catch (err) {
+      if (err?.code === 11000 || Array.isArray(err?.writeErrors)) {
+        inserted = Array.isArray(err?.insertedDocs) ? err.insertedDocs : [];
+        const writeErrors = Array.isArray(err?.writeErrors) ? err.writeErrors : [];
+        for (const we of writeErrors) {
+          const dupIdx = we?.index;
+          const dupEmail = dupIdx !== undefined ? validDocs[dupIdx]?.email : "";
+          rejected.push({
+            email: dupEmail || "",
+            reason: "already_exists",
+            detail: "Contact already exists in workspace",
+          });
+        }
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const importedCount = inserted.length;
+  const rejectedCount = rejected.length;
+  const rejectedTruncated = rejected.length > REJECTED_PREVIEW_LIMIT;
+  const rejectedPreview = rejected.slice(0, REJECTED_PREVIEW_LIMIT);
+
+  await logActivity({
+    userId: ownerId,
+    action: "LEADS_IMPORTED",
+    category: "lead",
+    status: "success",
+    statusCode: 200,
+    resource: "CampaignLead",
+    description: `Imported ${importedCount}/${totalReceived} contact(s) (${rejectedCount} rejected)`,
+    metadata: { totalReceived, importedCount, rejectedCount },
+    req,
+  });
+
+  res.status(200).json({
+    success: true,
+    totalReceived,
+    importedCount,
+    rejectedCount,
+    rejectedPreview,
+    rejectedTruncated,
+    data: inserted.map(serializeLead),
   });
 });
 
@@ -1047,11 +1274,13 @@ export const validateCampaignEmails = asyncHandler(async (req, res) => {
     throw new ApiError(400, "emails (or recipients) must be a non-empty array");
   }
 
-  const result = await validateEmailsBatch(rawList);
+  const result = await validateEmailsBatch(rawList, { checkMx: isMxCheckEnabled() });
 
   res.status(200).json({
     success: true,
     summary: result.summary,
+    disposableCount: result.disposableCount,
+    roleAddresses: result.roleAddresses,
     valid: result.valid,
     invalid: result.invalid,
   });

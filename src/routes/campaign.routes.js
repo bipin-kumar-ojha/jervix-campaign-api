@@ -17,6 +17,7 @@ import {
   getEmailTemplateById,
   getEmailTemplates,
   handleBrevoWebhook,
+  importCampaignLeads,
   launchEmailCampaign,
   sendTestCampaignEmail,
   syncAllCampaignStatuses,
@@ -220,8 +221,19 @@ router.post("/webhooks/brevo", handleBrevoWebhook);
 
 router.use(authMiddleware);
 
+const importLeadsValidation = [
+  body().custom((payload = {}) => {
+    const list = payload.leads ?? payload.contacts ?? payload.rows;
+    if (!Array.isArray(list) || list.length === 0 || list.length > 2000) {
+      throw new Error("leads (or contacts / rows) must be a non-empty array (max 2000)");
+    }
+    return true;
+  }),
+];
+
 router.get("/leads", getCampaignLeads);
 router.post("/leads", createLeadValidation, validateRequest, createCampaignLead);
+router.post("/leads/import", importLeadsValidation, validateRequest, importCampaignLeads);
 router.put("/leads/:id", idParamValidation, updateLeadValidation, validateRequest, updateCampaignLead);
 router.patch("/leads/:id", idParamValidation, updateLeadValidation, validateRequest, updateCampaignLead);
 router.delete("/leads/:id", idParamValidation, validateRequest, deleteCampaignLead);

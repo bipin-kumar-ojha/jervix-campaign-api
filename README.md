@@ -68,7 +68,8 @@ All auth endpoints support both `Authorization: Bearer <token>` and HTTP-only co
 ### Campaigns (`/api/v1/campaigns` and `/api/campaigns`)
 - `POST /unsubscribe` — **Public (no auth)**. Accepts `{ email, token?, campaignId?, reason? }`, marks matching contact(s) as `unsubscribed: true`
 - `GET /leads` — List workspace contacts including `groups`, `group`, `website`, `phone`, `location`, `category`, `unsubscribed`, `unsubscribedAt`, `unsubscribeReason` (optionally merges legacy `WebsiteLead` & `Partner` for configured admin when `INCLUDE_LEGACY_LEADS=true`)
-- `POST /leads` — Create contact (`name`, `email`, `businessName`, `source`, `groups`, `group`, optional `website`, `phone`, `location`, `category` + common aliases)
+- `POST /leads` — Create contact (`name`, `email`, `businessName`, `source`, `groups`, `group`, optional `website`, `phone`, `location`, `category` + common aliases); rejects invalid syntax, disposable domains, and dead/no-MX domains, and sets `isRoleAddress`
+- `POST /leads/import` — Bulk import contacts (`leads` / `contacts` / `rows`, max 2000) with pre-import deduplication, syntax check, disposable domain blocking, batched cached DNS/MX lookup (`BATCH_SIZE = 15`), and `isRoleAddress` flagging; returns `{ success, totalReceived, importedCount, rejectedCount, rejectedPreview, rejectedTruncated, data }`
 - `PUT /leads/:id` (alias `PATCH /leads/:id`) — Update contact details and/or group assignment (`groups`, `group`, optional `name`, `businessName`, `source`, `website`, `phone`, `location`, `category` + common aliases)
 - `DELETE /leads/:id` — Delete contact
 - `GET /groups` — List workspace contact groups

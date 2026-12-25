@@ -122,6 +122,11 @@ const campaignLeadSchema = new mongoose.Schema(
       default: "active",
       maxlength: 40,
     },
+
+    isRoleAddress: {
+      type: Boolean,
+      default: false,
+    },
   },
   {
     timestamps: true,
