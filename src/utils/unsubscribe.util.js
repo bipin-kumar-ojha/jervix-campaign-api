@@ -68,9 +68,12 @@ export const resolveUnsubscribeBaseUrl = () => {
     .replace(/\/+$/, "");
 
   if (!candidate) return DEFAULT_UNSUBSCRIBE_BASE_URL;
-  if (process.env.NODE_ENV === "production" && LOCALHOST_ORIGIN_REGEX.test(candidate)) {
+  if (
+    process.env.ALLOW_LOCALHOST_UNSUBSCRIBE !== "true"
+    && LOCALHOST_ORIGIN_REGEX.test(candidate)
+  ) {
     console.warn(
-      `⚠️  Refusing localhost unsubscribe URL ("${candidate}") in production; using ${DEFAULT_UNSUBSCRIBE_BASE_URL}.`,
+      `⚠️  Refusing localhost unsubscribe URL ("${candidate}"); using ${DEFAULT_UNSUBSCRIBE_BASE_URL}. Set ALLOW_LOCALHOST_UNSUBSCRIBE=true only for local testing.`,
     );
     return DEFAULT_UNSUBSCRIBE_BASE_URL;
   }

@@ -6,7 +6,8 @@ const startServer = async () => {
   await connectDatabase();
 
   const server = app.listen(env.port, () => {
-    console.log(`🚀 Jervix Campaign API running on port ${env.port}`);
+    console.log(`🚀 Jervix Campaign API running on port ${env.port} (NODE_ENV=${env.nodeEnv})`);
+    console.log(`🔗 Unsubscribe base URL: ${env.unsubscribeBaseUrl}`);
   });
 
   server.keepAliveTimeout = 65000;

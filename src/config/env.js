@@ -50,9 +50,12 @@ const LOCALHOST_ORIGIN_REGEX = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(
 const sanitizePublicOrigin = (rawValue, varName) => {
   const cleaned = String(rawValue || "").trim().replace(/\/+$/, "");
   if (!cleaned) return DEFAULT_PUBLIC_FRONTEND_ORIGIN;
-  if (process.env.NODE_ENV === "production" && LOCALHOST_ORIGIN_REGEX.test(cleaned)) {
+  if (
+    process.env.ALLOW_LOCALHOST_UNSUBSCRIBE !== "true"
+    && LOCALHOST_ORIGIN_REGEX.test(cleaned)
+  ) {
     console.warn(
-      `⚠️  ${varName} is set to localhost ("${cleaned}") in production; falling back to ${DEFAULT_PUBLIC_FRONTEND_ORIGIN}.`,
+      `⚠️  ${varName} is set to localhost ("${cleaned}"); falling back to ${DEFAULT_PUBLIC_FRONTEND_ORIGIN}. Set ALLOW_LOCALHOST_UNSUBSCRIBE=true only for local testing.`,
     );
     return DEFAULT_PUBLIC_FRONTEND_ORIGIN;
   }
