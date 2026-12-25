@@ -76,7 +76,7 @@ export const getNewUserWarmupState = (user, now = new Date()) => {
   const warmupDays = getNewUserWarmupDays();
   const warmupDailyLimit = getNewUserDailyLimit();
 
-  if (isSuperAdminUser(user) || warmupDays <= 0 || !user?.createdAt) {
+  if (isSuperAdminUser(user) || warmupDays <= 0 || !user?.planStartedAt) {
     return {
       isWarmup: false,
       warmupDays,
@@ -85,8 +85,8 @@ export const getNewUserWarmupState = (user, now = new Date()) => {
     };
   }
 
-  const createdMs = new Date(user.createdAt).getTime();
-  if (Number.isNaN(createdMs)) {
+  const startMs = new Date(user.planStartedAt).getTime();
+  if (Number.isNaN(startMs)) {
     return {
       isWarmup: false,
       warmupDays,
@@ -95,7 +95,7 @@ export const getNewUserWarmupState = (user, now = new Date()) => {
     };
   }
 
-  const endsAtMs = createdMs + warmupDays * 24 * 60 * 60 * 1000;
+  const endsAtMs = startMs + warmupDays * 24 * 60 * 60 * 1000;
   const isWarmup = now.getTime() < endsAtMs;
   return {
     isWarmup,
@@ -1283,7 +1283,7 @@ export const sendTestCampaignEmail = asyncHandler(async (req, res) => {
       });
       throw new ApiError(
         429,
-        `New account limit reached: you can send up to ${warmup.warmupDailyLimit} emails per day during your first ${warmup.warmupDays} days. Please try again tomorrow.`,
+        `New account limit reached: you can send up to ${warmup.warmupDailyLimit} emails per day during your first ${warmup.warmupDays} days after your first payment. Please try again tomorrow.`,
         true,
         "DAILY_LIMIT_EXCEEDED",
       );
@@ -1499,8 +1499,8 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
       });
 
       const msg = remainingToday === 0
-        ? `New account limit reached: you can send up to ${warmup.warmupDailyLimit} emails per day during your first ${warmup.warmupDays} days. Please try again tomorrow.`
-        : `New account limit: you can only send ${remainingToday} more email(s) today (max ${warmup.warmupDailyLimit}/day for your first ${warmup.warmupDays} days). You tried to send ${deliverableEntries.length}.`;
+        ? `New account limit reached: you can send up to ${warmup.warmupDailyLimit} emails per day during your first ${warmup.warmupDays} days after your first payment. Please try again tomorrow.`
+        : `New account limit: you can only send ${remainingToday} more email(s) today (max ${warmup.warmupDailyLimit}/day for your first ${warmup.warmupDays} days after your first payment). You tried to send ${deliverableEntries.length}.`;
 
       throw new ApiError(429, msg, true, "DAILY_LIMIT_EXCEEDED");
     }

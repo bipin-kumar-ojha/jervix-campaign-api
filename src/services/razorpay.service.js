@@ -150,10 +150,8 @@ export const activateUserSubscription = async ({
   }
 
   const nextValidTill = computeNextPlanValidTill(currentUser.planValidTill, now);
-  const nextStartedAt =
-    currentUser.subscriptionStatus === "active" && currentUser.planStartedAt
-      ? currentUser.planStartedAt
-      : now;
+  // Preserve original first payment timestamp so renewals never restart the 2-day warm-up
+  const nextStartedAt = currentUser.planStartedAt || now;
 
   let updatedPayment = null;
   if (existingPayment) {

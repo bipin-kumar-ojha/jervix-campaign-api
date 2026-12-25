@@ -106,6 +106,7 @@ const sampleUser = {
   approvalStatus: "approved",
   plan: "pro_499",
   subscriptionStatus: "active",
+  planStartedAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
   planValidTill: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
   createdAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
   tokenVersion: 0,
@@ -394,12 +395,13 @@ test("Non-superadmin users never see global Brevo quota; new users get 20/day wa
     restoreOld();
   }
 
-  // 2. New user registered 2 hours ago: 20/day limit (5+10 already sent = 15 used, 5 left)
+  // 2. User registered 30 days ago, but made FIRST PAYMENT 2 hours ago -> 20/day limit applies
   const newUser = {
     ...sampleUser,
     _id: "6b213e1ff1f5b2027d9bcc99",
     email: "newuser@acme.com",
-    createdAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+    createdAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000),
+    planStartedAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
   };
   const restoreNew = mockAuth(newUser);
   try {
