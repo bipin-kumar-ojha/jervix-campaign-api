@@ -1162,3 +1162,71 @@ test("PRO_PLAN_BASE_AMOUNT_PAISE=100 creates ₹1 + 18% GST (118 paise) live-tes
     setRazorpayClientForTesting(null);
   }
 });
+
+test("GET /api/v1/payments/pricing returns public read-only pricing synced with env and create-order", async () => {
+  const origBase = process.env.PRO_PLAN_BASE_AMOUNT_PAISE;
+  const origGst = process.env.PRO_PLAN_GST_RATE_PERCENT;
+
+  try {
+    delete process.env.PRO_PLAN_BASE_AMOUNT_PAISE;
+    delete process.env.PRO_PLAN_GST_RATE_PERCENT;
+
+    const defaultRes = await invokeApp({
+      method: "GET",
+      url: "/api/v1/payments/pricing",
+    });
+
+    assert.equal(defaultRes.status, 200);
+    assert.deepEqual(defaultRes.json, {
+      success: true,
+      plan: "pro_499",
+      currency: "INR",
+      amount: 58882,
+      baseAmount: 49900,
+      gstRatePercent: 18,
+      gstAmount: 8982,
+      pricing: {
+        baseAmount: 49900,
+        baseAmountINR: 499,
+        gstRatePercent: 18,
+        gstAmount: 8982,
+        gstAmountINR: 89.82,
+        totalAmount: 58882,
+        totalAmountINR: 588.82,
+      },
+    });
+
+    process.env.PRO_PLAN_BASE_AMOUNT_PAISE = "100";
+    process.env.PRO_PLAN_GST_RATE_PERCENT = "18";
+
+    const overrideRes = await invokeApp({
+      method: "GET",
+      url: "/api/v1/payments/pricing",
+    });
+
+    assert.equal(overrideRes.status, 200);
+    assert.deepEqual(overrideRes.json, {
+      success: true,
+      plan: "pro_499",
+      currency: "INR",
+      amount: 118,
+      baseAmount: 100,
+      gstRatePercent: 18,
+      gstAmount: 18,
+      pricing: {
+        baseAmount: 100,
+        baseAmountINR: 1,
+        gstRatePercent: 18,
+        gstAmount: 18,
+        gstAmountINR: 0.18,
+        totalAmount: 118,
+        totalAmountINR: 1.18,
+      },
+    });
+  } finally {
+    if (origBase === undefined) delete process.env.PRO_PLAN_BASE_AMOUNT_PAISE;
+    else process.env.PRO_PLAN_BASE_AMOUNT_PAISE = origBase;
+    if (origGst === undefined) delete process.env.PRO_PLAN_GST_RATE_PERCENT;
+    else process.env.PRO_PLAN_GST_RATE_PERCENT = origGst;
+  }
+});

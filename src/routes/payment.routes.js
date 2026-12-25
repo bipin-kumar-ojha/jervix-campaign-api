@@ -10,6 +10,7 @@ import { PAYMENT_STATUSES } from "../models/payment.model.js";
 import {
   createOrder,
   getPaymentHistory,
+  getPricing,
   handleRazorpayWebhook,
   reconcileOwnOrder,
   recordInvoiceDownloaded,
@@ -65,6 +66,9 @@ const verifyPaymentValidation = [
 
 // Public webhook endpoint (raw body parsed in app.js before express.json)
 router.post("/webhook", handleRazorpayWebhook);
+
+// Public read-only pricing endpoint (no DB writes, stays in sync with create-order)
+router.get("/pricing", getPricing);
 
 router.get("/history", authMiddleware, historyQueryValidation, validateRequest, getPaymentHistory);
 router.post("/create-order", authMiddleware, createOrderRateLimiter, createOrder);

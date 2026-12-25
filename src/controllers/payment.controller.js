@@ -86,6 +86,29 @@ const formatPaymentRecord = (doc) => {
   };
 };
 
+export const getPricing = asyncHandler(async (req, res) => {
+  const pricing = getProPlanPricing();
+
+  res.status(200).json({
+    success: true,
+    plan: pricing.plan,
+    currency: pricing.currency,
+    amount: pricing.totalAmount,
+    baseAmount: pricing.baseAmount,
+    gstRatePercent: pricing.gstRatePercent,
+    gstAmount: pricing.gstAmount,
+    pricing: {
+      baseAmount: pricing.baseAmount,
+      baseAmountINR: pricing.baseAmountINR,
+      gstRatePercent: pricing.gstRatePercent,
+      gstAmount: pricing.gstAmount,
+      gstAmountINR: pricing.gstAmountINR,
+      totalAmount: pricing.totalAmount,
+      totalAmountINR: pricing.totalAmountINR,
+    },
+  });
+});
+
 export const getPaymentHistory = asyncHandler(async (req, res) => {
   const rawLimit = Number.parseInt(String(req.query.limit || "100"), 10);
   const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(rawLimit, 200) : 100;
