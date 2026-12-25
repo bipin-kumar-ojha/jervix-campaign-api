@@ -103,6 +103,9 @@ const sampleUser = {
   organizationId: "665200000000000000008019",
   role: "owner",
   approvalStatus: "approved",
+  plan: "pro_499",
+  subscriptionStatus: "active",
+  planValidTill: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
   tokenVersion: 0,
 };
 

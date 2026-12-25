@@ -116,6 +116,9 @@ const sampleUser = {
   role: "owner",
   defaultSenderName: "FinScale Labs",
   defaultSenderEmail: "",
+  plan: "pro_499",
+  subscriptionStatus: "active",
+  planValidTill: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
   tokenVersion: 0,
 };
 

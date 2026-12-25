@@ -99,6 +99,13 @@ All auth endpoints support both `Authorization: Bearer <token>` and HTTP-only co
 
 Stored in its own `client_follow_ups` collection (separate from `campaignleads`).
 
+### Billing & Razorpay Subscriptions (`/api/v1/payments` and `/api/payments`)
+- `POST /create-order` — **Auth required** (approved users only). Creates a ₹499 (`49900` paise, `INR`) Razorpay order, stores a `Payment` record (`campaign_payments`) with `status: "created"`, sets `user.razorpayOrderId` & `subscriptionStatus: "pending"` (if not already active), returns `{ success, orderId, amount, currency, keyId }`.
+- `POST /verify` — **Auth required**. Verifies HMAC-SHA256 `razorpay_order_id + "|" + razorpay_payment_id` signature, marks `Payment` as `"paid"`, and atomically activates `User` (`plan: "pro_499"`, `subscriptionStatus: "active"`, `planStartedAt`, `planValidTill: +30 days`, `razorpayPaymentId`).
+- `POST /webhook` — **Public (raw body)**. Verifies `x-razorpay-signature` using `RAZORPAY_WEBHOOK_SECRET`, handles `payment.captured` idempotently and `payment.failed` without downgrading already-paid orders.
+
+Campaign dispatch routes (`POST /api/v1/campaigns/send` and `POST /api/v1/campaigns/test`) require an active subscription via `requireActiveSubscription` (returns `402` with `code: "SUBSCRIPTION_REQUIRED"` when inactive or expired; superadmin `info@jervix.com` bypasses).
+
 ## Collection Isolation
 
 To stay safe even if temporarily connected to the same MongoDB database as `jervixOne_api`:

@@ -5,6 +5,8 @@ import { ApiError } from "../utils/ApiError.js";
 const SALT_ROUNDS = 12;
 
 export const APPROVAL_STATUSES = ["pending", "approved", "rejected"];
+export const SUBSCRIPTION_STATUSES = ["none", "pending", "active", "expired", "cancelled"];
+export const PLAN_TIERS = ["none", "pro_499"];
 
 const PROTECTED_SUPERADMIN_FIELDS = new Set([
   "name",
@@ -102,6 +104,9 @@ const sessionSchema = new mongoose.Schema(
   { _id: true },
 );
 
+
+
+
 const userSchema = new mongoose.Schema(
   {
     name: {
@@ -182,7 +187,45 @@ const userSchema = new mongoose.Schema(
       trim: true,
       default: "",
     },
+    plan: {
+      type: String,
+      enum: PLAN_TIERS,
+      default: "none",
+      index: true,
+    },
 
+    subscriptionStatus: {
+      type: String,
+      enum: SUBSCRIPTION_STATUSES,
+      default: "none",
+      index: true,
+    },
+
+    planStartedAt: {
+      type: Date,
+      default: null,
+    },
+
+    planValidTill: {
+      type: Date,
+      default: null,
+      index: true,
+    },
+
+    razorpayCustomerId: {
+      type: String,
+      default: null,
+    },
+
+    razorpayOrderId: {
+      type: String,
+      default: null,
+    },
+
+    razorpayPaymentId: {
+      type: String,
+      default: null,
+    },
     isActive: {
       type: Boolean,
       default: true,

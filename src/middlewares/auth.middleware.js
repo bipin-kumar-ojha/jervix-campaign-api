@@ -6,6 +6,10 @@ import {
   APPROVAL_MESSAGES,
   getEffectiveApprovalStatus,
 } from "../utils/approval.util.js";
+import {
+  getEffectiveSubscriptionStatus,
+  hasActiveSubscription,
+} from "../utils/subscription.util.js";
 import { logActivity } from "../services/activityLog.service.js";
 
 export const parseCookies = (cookieHeader = "") => {
@@ -66,7 +70,8 @@ export const authMiddleware = async (req, res, next) => {
     })
       .select(
         "name email companyName role organizationId isSuperAdmin approvalStatus " +
-        "approvedAt defaultSenderName defaultSenderEmail tokenVersion createdAt",
+        "approvedAt defaultSenderName defaultSenderEmail tokenVersion " +
+        "plan subscriptionStatus planStartedAt planValidTill createdAt",
       )
       .lean();
 
@@ -97,6 +102,11 @@ export const authMiddleware = async (req, res, next) => {
       isSuperAdmin: Boolean(user.isSuperAdmin),
       approvalStatus,
       approvedAt: user.approvedAt || null,
+      plan: user.plan || "none",
+      subscriptionStatus: getEffectiveSubscriptionStatus(user),
+      planStartedAt: user.planStartedAt || null,
+      planValidTill: user.planValidTill || null,
+      hasActiveSubscription: hasActiveSubscription(user),
       defaultSenderName: user.defaultSenderName || user.companyName,
       defaultSenderEmail: user.defaultSenderEmail || user.email,
       tokenVersion: user.tokenVersion,
@@ -145,5 +155,40 @@ export const requireSuperAdmin = (req, res, next) => {
     }).catch(() => null);
     return next(new ApiError(403, "Forbidden: superadmin access required"));
   }
+  return next();
+};
+
+export const requireActiveSubscription = (req, res, next) => {
+  const email = String(req.user?.email || "").trim().toLowerCase();
+  if (req.user?.isSuperAdmin === true && email === env.superAdminEmail) {
+    return next();
+  }
+
+  if (!hasActiveSubscription(req.user)) {
+    logActivity({
+      action: "SUBSCRIPTION_REQUIRED_BLOCKED",
+      category: "payment",
+      status: "blocked",
+      resource: "Subscription",
+      statusCode: 402,
+      description: `Blocked campaign action for ${email || "unknown"} — inactive or expired subscription`,
+      metadata: {
+        plan: req.user?.plan || "none",
+        subscriptionStatus: getEffectiveSubscriptionStatus(req.user),
+        planValidTill: req.user?.planValidTill || null,
+      },
+      req,
+    }).catch(() => null);
+
+    return next(
+      new ApiError(
+        402,
+        "Active ₹499/month subscription required to continue.",
+        true,
+        "SUBSCRIPTION_REQUIRED",
+      ),
+    );
+  }
+
   return next();
 };

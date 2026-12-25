@@ -1,6 +1,6 @@
 import express from "express";
 import { body, param } from "express-validator";
-import { authMiddleware } from "../middlewares/auth.middleware.js";
+import { authMiddleware, requireActiveSubscription } from "../middlewares/auth.middleware.js";
 import { validateRequest } from "../middlewares/validateRequest.js";
 import {
   createCampaignLead,
@@ -259,8 +259,8 @@ const validateEmailsValidation = [
 ];
 
 router.post("/validate-emails", validateEmailsValidation, validateRequest, validateCampaignEmails);
-router.post("/test", sendTestValidation, validateRequest, sendTestCampaignEmail);
-router.post("/send", sendCampaignValidation, validateRequest, launchEmailCampaign);
+router.post("/test", requireActiveSubscription, sendTestValidation, validateRequest, sendTestCampaignEmail);
+router.post("/send", requireActiveSubscription, sendCampaignValidation, validateRequest, launchEmailCampaign);
 
 router.get("/quota", getCampaignQuota);
 router.get("/history", getCampaignHistory);

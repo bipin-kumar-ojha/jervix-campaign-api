@@ -114,4 +114,8 @@ export const env = {
   frontendOrigin: resolvedFrontendOrigin,
   unsubscribeBaseUrl: resolvedUnsubscribeBaseUrl,
   unsubscribeSecret: (process.env.UNSUBSCRIBE_SECRET || process.env.JWT_SECRET).trim(),
+
+  razorpayKeyId: (process.env.RAZORPAY_KEY_ID || "").trim(),
+  razorpayKeySecret: (process.env.RAZORPAY_KEY_SECRET || "").trim(),
+  razorpayWebhookSecret: (process.env.RAZORPAY_WEBHOOK_SECRET || "").trim(),
 };

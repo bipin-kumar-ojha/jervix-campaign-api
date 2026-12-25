@@ -9,6 +9,7 @@ export const ACTIVITY_LOG_CATEGORIES = [
   "group",
   "template",
   "follow_up",
+  "payment",
   "webhook",
   "system",
 ];

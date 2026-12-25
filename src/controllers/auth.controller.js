@@ -13,6 +13,7 @@ import {
   APPROVAL_MESSAGES,
   getEffectiveApprovalStatus,
 } from "../utils/approval.util.js";
+import { formatSubscriptionSummary } from "../utils/subscription.util.js";
 import { newRegistrationAdminTemplate } from "../utils/approvalEmail.template.js";
 
 const hashToken = (token) =>
@@ -29,6 +30,7 @@ const formatPublicUser = (user) => ({
   isSuperAdmin: Boolean(user.isSuperAdmin),
   approvalStatus: getEffectiveApprovalStatus(user),
   approvedAt: user.approvedAt || null,
+  ...formatSubscriptionSummary(user),
   defaultSenderName: user.defaultSenderName || user.companyName || user.name,
   defaultSenderEmail: user.defaultSenderEmail || user.email,
   createdAt: user.createdAt,
@@ -219,6 +221,7 @@ export const login = asyncHandler(async (req, res) => {
     isDeleted: false,
   }).select(
     "+password name email companyName role organizationId isSuperAdmin approvalStatus approvedAt approvedBy " +
+    "plan subscriptionStatus planStartedAt planValidTill " +
     "defaultSenderName defaultSenderEmail tokenVersion loginAttempts lockUntil createdAt",
   );
 
@@ -377,7 +380,11 @@ export const me = asyncHandler(async (req, res) => {
     isActive: true,
     isDeleted: false,
   })
-    .select("name email companyName role organizationId isSuperAdmin approvalStatus approvedAt defaultSenderName defaultSenderEmail createdAt")
+    .select(
+      "name email companyName role organizationId isSuperAdmin approvalStatus approvedAt " +
+      "plan subscriptionStatus planStartedAt planValidTill " +
+      "defaultSenderName defaultSenderEmail createdAt",
+    )
     .lean();
 
   if (!user) {
@@ -460,7 +467,11 @@ export const updateProfile = asyncHandler(async (req, res) => {
     { $set: updates },
     { new: true, runValidators: true },
   )
-    .select("name email companyName role organizationId isSuperAdmin approvalStatus approvedAt defaultSenderName defaultSenderEmail createdAt")
+    .select(
+      "name email companyName role organizationId isSuperAdmin approvalStatus approvedAt " +
+      "plan subscriptionStatus planStartedAt planValidTill " +
+      "defaultSenderName defaultSenderEmail createdAt",
+    )
     .lean();
 
   if (!user) {
