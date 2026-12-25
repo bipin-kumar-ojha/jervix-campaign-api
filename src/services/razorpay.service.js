@@ -6,13 +6,10 @@ import { ApiError } from "../utils/ApiError.js";
 import { Payment } from "../models/payment.model.js";
 import { User } from "../models/user.model.js";
 import {
-  PRO_PLAN_AMOUNT_PAISE,
-  PRO_PLAN_BASE_AMOUNT_PAISE,
   PRO_PLAN_CURRENCY,
-  PRO_PLAN_GST_AMOUNT_PAISE,
-  PRO_PLAN_GST_RATE_PERCENT,
   PRO_PLAN_ID,
   computeNextPlanValidTill,
+  getProPlanPricing,
 } from "../utils/subscription.util.js";
 
 let razorpayClient = null;
@@ -108,10 +105,11 @@ export const extractRazorpayPaymentDetails = (entity = {}) => {
 
 export const createSubscriptionOrder = async ({ userId, organizationId, email }) => {
   const client = getRazorpayClient();
+  const pricing = getProPlanPricing();
   const receipt = `jm_${String(userId).slice(-8)}_${Date.now()}`;
 
   const order = await client.orders.create({
-    amount: PRO_PLAN_AMOUNT_PAISE,
+    amount: pricing.totalAmount,
     currency: PRO_PLAN_CURRENCY,
     receipt,
     notes: {
@@ -119,10 +117,10 @@ export const createSubscriptionOrder = async ({ userId, organizationId, email })
       organizationId: organizationId ? String(organizationId) : "",
       email: String(email || "").toLowerCase(),
       plan: PRO_PLAN_ID,
-      baseAmount: String(PRO_PLAN_BASE_AMOUNT_PAISE),
-      gstRatePercent: String(PRO_PLAN_GST_RATE_PERCENT),
-      gstAmount: String(PRO_PLAN_GST_AMOUNT_PAISE),
-      totalAmount: String(PRO_PLAN_AMOUNT_PAISE),
+      baseAmount: String(pricing.baseAmount),
+      gstRatePercent: String(pricing.gstRatePercent),
+      gstAmount: String(pricing.gstAmount),
+      totalAmount: String(pricing.totalAmount),
     },
   });
 
@@ -206,7 +204,8 @@ export const activateUserSubscription = async ({
   }
 
   // Strictly validate amount & currency when known
-  const expectedAmount = Number(existingPayment?.amount ?? PRO_PLAN_AMOUNT_PAISE);
+  const pricing = getProPlanPricing();
+  const expectedAmount = Number(existingPayment?.amount ?? pricing.totalAmount);
   const expectedCurrency = String(existingPayment?.currency || PRO_PLAN_CURRENCY).toUpperCase();
   if (paidAmount !== null && paidAmount !== undefined && Number.isFinite(Number(paidAmount))) {
     if (Number(paidAmount) !== expectedAmount) {
@@ -328,10 +327,10 @@ export const activateUserSubscription = async ({
       organizationId: resolvedOrgId,
       razorpayOrderId: orderId,
       razorpayPaymentId: paymentId,
-      amount: PRO_PLAN_AMOUNT_PAISE,
-      baseAmount: PRO_PLAN_BASE_AMOUNT_PAISE,
-      gstRatePercent: PRO_PLAN_GST_RATE_PERCENT,
-      gstAmount: PRO_PLAN_GST_AMOUNT_PAISE,
+      amount: pricing.totalAmount,
+      baseAmount: pricing.baseAmount,
+      gstRatePercent: pricing.gstRatePercent,
+      gstAmount: pricing.gstAmount,
       currency: PRO_PLAN_CURRENCY,
       plan: PRO_PLAN_ID,
       status: "paid",

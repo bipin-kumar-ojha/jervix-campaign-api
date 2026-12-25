@@ -1,28 +1,65 @@
 export const PRO_PLAN_ID = "pro_499";
-export const PRO_PLAN_BASE_AMOUNT_PAISE = 49900; // ₹499.00
-export const PRO_PLAN_GST_RATE_PERCENT = 18;
+export const DEFAULT_PRO_PLAN_BASE_AMOUNT_PAISE = 49900; // ₹499.00
+export const DEFAULT_PRO_PLAN_GST_RATE_PERCENT = 18;
+
+const parseBaseAmountPaise = (raw) => {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return DEFAULT_PRO_PLAN_BASE_AMOUNT_PAISE;
+  }
+  const parsed = Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 100) {
+    return DEFAULT_PRO_PLAN_BASE_AMOUNT_PAISE;
+  }
+  return parsed;
+};
+
+const parseGstRatePercent = (raw) => {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return DEFAULT_PRO_PLAN_GST_RATE_PERCENT;
+  }
+  const parsed = Number.parseFloat(String(raw).trim());
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+    return DEFAULT_PRO_PLAN_GST_RATE_PERCENT;
+  }
+  return parsed;
+};
+
+export const PRO_PLAN_BASE_AMOUNT_PAISE = parseBaseAmountPaise(
+  process.env.PRO_PLAN_BASE_AMOUNT_PAISE,
+);
+export const PRO_PLAN_GST_RATE_PERCENT = parseGstRatePercent(
+  process.env.PRO_PLAN_GST_RATE_PERCENT,
+);
 export const PRO_PLAN_GST_AMOUNT_PAISE = Math.round(
   (PRO_PLAN_BASE_AMOUNT_PAISE * PRO_PLAN_GST_RATE_PERCENT) / 100,
-); // ₹89.82 (8982 paise)
-export const PRO_PLAN_AMOUNT_PAISE = PRO_PLAN_BASE_AMOUNT_PAISE + PRO_PLAN_GST_AMOUNT_PAISE; // ₹588.82 (58882 paise)
+);
+export const PRO_PLAN_AMOUNT_PAISE = PRO_PLAN_BASE_AMOUNT_PAISE + PRO_PLAN_GST_AMOUNT_PAISE;
 export const PRO_PLAN_CURRENCY = "INR";
 export const PRO_PLAN_DURATION_DAYS = 30;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
-export const getProPlanPricing = () => ({
-  plan: PRO_PLAN_ID,
-  currency: PRO_PLAN_CURRENCY,
-  baseAmount: PRO_PLAN_BASE_AMOUNT_PAISE,
-  baseAmountINR: PRO_PLAN_BASE_AMOUNT_PAISE / 100,
-  gstRatePercent: PRO_PLAN_GST_RATE_PERCENT,
-  gstAmount: PRO_PLAN_GST_AMOUNT_PAISE,
-  gstAmountINR: PRO_PLAN_GST_AMOUNT_PAISE / 100,
-  totalAmount: PRO_PLAN_AMOUNT_PAISE,
-  totalAmountINR: PRO_PLAN_AMOUNT_PAISE / 100,
-});
+export const getProPlanPricing = () => {
+  const baseAmount = parseBaseAmountPaise(process.env.PRO_PLAN_BASE_AMOUNT_PAISE);
+  const gstRatePercent = parseGstRatePercent(process.env.PRO_PLAN_GST_RATE_PERCENT);
+  const gstAmount = Math.round((baseAmount * gstRatePercent) / 100);
+  const totalAmount = baseAmount + gstAmount;
+
+  return {
+    plan: PRO_PLAN_ID,
+    currency: PRO_PLAN_CURRENCY,
+    baseAmount,
+    baseAmountINR: baseAmount / 100,
+    gstRatePercent,
+    gstAmount,
+    gstAmountINR: gstAmount / 100,
+    totalAmount,
+    totalAmountINR: totalAmount / 100,
+  };
+};
 
 export const resolvePaymentBreakdown = (doc = {}) => {
-  const amount = Number(doc.amount ?? PRO_PLAN_AMOUNT_PAISE);
+  const pricing = getProPlanPricing();
+  const amount = Number(doc.amount ?? pricing.totalAmount);
   const hasStoredBreakdown =
     doc.baseAmount !== undefined
     && doc.baseAmount !== null
@@ -33,16 +70,16 @@ export const resolvePaymentBreakdown = (doc = {}) => {
     return {
       amount,
       baseAmount: Number(doc.baseAmount),
-      gstRatePercent: Number(doc.gstRatePercent ?? PRO_PLAN_GST_RATE_PERCENT),
+      gstRatePercent: Number(doc.gstRatePercent ?? pricing.gstRatePercent),
       gstAmount: Number(doc.gstAmount),
     };
   }
 
   // Legacy pre-GST ₹499 records should not falsely show GST
-  if (amount === PRO_PLAN_BASE_AMOUNT_PAISE) {
+  if (amount === DEFAULT_PRO_PLAN_BASE_AMOUNT_PAISE) {
     return {
       amount,
-      baseAmount: PRO_PLAN_BASE_AMOUNT_PAISE,
+      baseAmount: DEFAULT_PRO_PLAN_BASE_AMOUNT_PAISE,
       gstRatePercent: 0,
       gstAmount: 0,
     };
@@ -50,9 +87,9 @@ export const resolvePaymentBreakdown = (doc = {}) => {
 
   return {
     amount,
-    baseAmount: PRO_PLAN_BASE_AMOUNT_PAISE,
-    gstRatePercent: PRO_PLAN_GST_RATE_PERCENT,
-    gstAmount: Math.max(0, amount - PRO_PLAN_BASE_AMOUNT_PAISE),
+    baseAmount: DEFAULT_PRO_PLAN_BASE_AMOUNT_PAISE,
+    gstRatePercent: DEFAULT_PRO_PLAN_GST_RATE_PERCENT,
+    gstAmount: Math.max(0, amount - DEFAULT_PRO_PLAN_BASE_AMOUNT_PAISE),
   };
 };
 

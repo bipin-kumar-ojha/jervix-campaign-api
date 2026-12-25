@@ -7,11 +7,7 @@ import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/ApiError.js";
 import { getEffectiveApprovalStatus } from "../utils/approval.util.js";
 import {
-  PRO_PLAN_AMOUNT_PAISE,
-  PRO_PLAN_BASE_AMOUNT_PAISE,
   PRO_PLAN_CURRENCY,
-  PRO_PLAN_GST_AMOUNT_PAISE,
-  PRO_PLAN_GST_RATE_PERCENT,
   PRO_PLAN_ID,
   computeNextPlanValidTill,
   formatSubscriptionSummary,
@@ -147,14 +143,15 @@ export const createOrder = asyncHandler(async (req, res) => {
   });
 
   const pricing = getProPlanPricing();
+  const orderAmount = Number(order.amount ?? pricing.totalAmount);
   const createdPayment = await Payment.create({
     userId: req.user._id,
     organizationId: req.user.organizationId || null,
     razorpayOrderId: order.id,
-    amount: Number(order.amount ?? PRO_PLAN_AMOUNT_PAISE),
-    baseAmount: PRO_PLAN_BASE_AMOUNT_PAISE,
-    gstRatePercent: PRO_PLAN_GST_RATE_PERCENT,
-    gstAmount: PRO_PLAN_GST_AMOUNT_PAISE,
+    amount: orderAmount,
+    baseAmount: pricing.baseAmount,
+    gstRatePercent: pricing.gstRatePercent,
+    gstAmount: pricing.gstAmount,
     currency: String(order.currency || PRO_PLAN_CURRENCY).toUpperCase(),
     plan: PRO_PLAN_ID,
     status: "created",
@@ -163,10 +160,10 @@ export const createOrder = asyncHandler(async (req, res) => {
     userAgent: String(req.headers?.["user-agent"] || "").trim(),
     metadata: {
       receipt: order.receipt || null,
-      baseAmount: PRO_PLAN_BASE_AMOUNT_PAISE,
-      gstRatePercent: PRO_PLAN_GST_RATE_PERCENT,
-      gstAmount: PRO_PLAN_GST_AMOUNT_PAISE,
-      totalAmount: Number(order.amount ?? PRO_PLAN_AMOUNT_PAISE),
+      baseAmount: pricing.baseAmount,
+      gstRatePercent: pricing.gstRatePercent,
+      gstAmount: pricing.gstAmount,
+      totalAmount: orderAmount,
     },
   });
 
@@ -186,15 +183,15 @@ export const createOrder = asyncHandler(async (req, res) => {
     source: "client",
     severity: "info",
     status: "created",
-    amount: Number(order.amount ?? PRO_PLAN_AMOUNT_PAISE),
+    amount: orderAmount,
     currency: String(order.currency || PRO_PLAN_CURRENCY).toUpperCase(),
     message: `Created Razorpay order ${order.id} (₹${pricing.baseAmountINR} + ${pricing.gstRatePercent}% GST ₹${pricing.gstAmountINR} = ₹${pricing.totalAmountINR}/month)`,
     payload: {
       receipt: order.receipt || null,
-      baseAmount: PRO_PLAN_BASE_AMOUNT_PAISE,
-      gstRatePercent: PRO_PLAN_GST_RATE_PERCENT,
-      gstAmount: PRO_PLAN_GST_AMOUNT_PAISE,
-      totalAmount: Number(order.amount ?? PRO_PLAN_AMOUNT_PAISE),
+      baseAmount: pricing.baseAmount,
+      gstRatePercent: pricing.gstRatePercent,
+      gstAmount: pricing.gstAmount,
+      totalAmount: orderAmount,
       plan: PRO_PLAN_ID,
     },
     req,
@@ -203,10 +200,10 @@ export const createOrder = asyncHandler(async (req, res) => {
   res.status(201).json({
     success: true,
     orderId: order.id,
-    amount: Number(order.amount ?? PRO_PLAN_AMOUNT_PAISE),
-    baseAmount: PRO_PLAN_BASE_AMOUNT_PAISE,
-    gstRatePercent: PRO_PLAN_GST_RATE_PERCENT,
-    gstAmount: PRO_PLAN_GST_AMOUNT_PAISE,
+    amount: orderAmount,
+    baseAmount: pricing.baseAmount,
+    gstRatePercent: pricing.gstRatePercent,
+    gstAmount: pricing.gstAmount,
     currency: String(order.currency || PRO_PLAN_CURRENCY).toUpperCase(),
     keyId: getRazorpayKeyId(),
     pricing,

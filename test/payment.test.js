@@ -1079,3 +1079,86 @@ test("POST /api/v1/payments/:orderId/invoice-downloaded tracks downloads for own
     PaymentEvent.create = origEventCreate;
   }
 });
+
+test("PRO_PLAN_BASE_AMOUNT_PAISE=100 creates ₹1 + 18% GST (118 paise) live-test order and rejects <100", async () => {
+  const origBase = process.env.PRO_PLAN_BASE_AMOUNT_PAISE;
+  const origGst = process.env.PRO_PLAN_GST_RATE_PERCENT;
+  const origUserFindOne = User.findOne;
+  const origUserUpdate = User.findByIdAndUpdate;
+  const origPaymentCreate = Payment.create;
+  const origEventCreate = PaymentEvent.create;
+
+  let razorpayPayload = null;
+  let storedPayment = null;
+
+  setRazorpayClientForTesting({
+    orders: {
+      create: async (payload) => {
+        razorpayPayload = payload;
+        return {
+          id: "order_live_1rs_test",
+          amount: payload.amount,
+          currency: payload.currency,
+          receipt: payload.receipt,
+        };
+      },
+    },
+  });
+
+  User.findOne = () => makeQueryChain(approvedUnpaidUser);
+  User.findByIdAndUpdate = async () => approvedUnpaidUser;
+  Payment.create = async (doc) => {
+    storedPayment = doc;
+    return { _id: "665200000000000000009777", ...doc };
+  };
+  PaymentEvent.create = async () => ({});
+
+  try {
+    process.env.PRO_PLAN_BASE_AMOUNT_PAISE = "100";
+    process.env.PRO_PLAN_GST_RATE_PERCENT = "18";
+
+    const res = await invokeApp({
+      method: "POST",
+      url: "/api/v1/payments/create-order",
+      headers: { Authorization: `Bearer ${signAccessToken(approvedUnpaidUser._id)}` },
+    });
+
+    assert.equal(res.status, 201);
+    assert.equal(razorpayPayload.amount, 118);
+    assert.equal(razorpayPayload.notes.baseAmount, "100");
+    assert.equal(razorpayPayload.notes.gstAmount, "18");
+    assert.equal(razorpayPayload.notes.totalAmount, "118");
+    assert.equal(res.json.amount, 118);
+    assert.equal(res.json.baseAmount, 100);
+    assert.equal(res.json.gstRatePercent, 18);
+    assert.equal(res.json.gstAmount, 18);
+    assert.equal(res.json.pricing.baseAmountINR, 1);
+    assert.equal(res.json.pricing.gstAmountINR, 0.18);
+    assert.equal(res.json.pricing.totalAmountINR, 1.18);
+    assert.equal(storedPayment.amount, 118);
+    assert.equal(storedPayment.baseAmount, 100);
+    assert.equal(storedPayment.gstAmount, 18);
+
+    // Below ₹1 (e.g. 0 or 50 paise) safely falls back to ₹499 + 18% GST (58882)
+    process.env.PRO_PLAN_BASE_AMOUNT_PAISE = "50";
+    const fallbackRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/payments/create-order",
+      headers: { Authorization: `Bearer ${signAccessToken(approvedUnpaidUser._id)}` },
+    });
+    assert.equal(fallbackRes.status, 201);
+    assert.equal(fallbackRes.json.amount, 58882);
+    assert.equal(fallbackRes.json.baseAmount, 49900);
+    assert.equal(fallbackRes.json.gstAmount, 8982);
+  } finally {
+    if (origBase === undefined) delete process.env.PRO_PLAN_BASE_AMOUNT_PAISE;
+    else process.env.PRO_PLAN_BASE_AMOUNT_PAISE = origBase;
+    if (origGst === undefined) delete process.env.PRO_PLAN_GST_RATE_PERCENT;
+    else process.env.PRO_PLAN_GST_RATE_PERCENT = origGst;
+    User.findOne = origUserFindOne;
+    User.findByIdAndUpdate = origUserUpdate;
+    Payment.create = origPaymentCreate;
+    PaymentEvent.create = origEventCreate;
+    setRazorpayClientForTesting(null);
+  }
+});

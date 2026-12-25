@@ -119,6 +119,31 @@ export const env = {
   razorpayKeySecret: (process.env.RAZORPAY_KEY_SECRET || "").trim(),
   razorpayWebhookSecret: (process.env.RAZORPAY_WEBHOOK_SECRET || "").trim(),
 
+  proPlanBaseAmountPaise: (() => {
+    const raw = process.env.PRO_PLAN_BASE_AMOUNT_PAISE;
+    if (raw === undefined || raw === null || String(raw).trim() === "") return 49900;
+    const parsed = Number.parseInt(String(raw).trim(), 10);
+    if (!Number.isFinite(parsed) || parsed < 100) {
+      console.warn(
+        `⚠️  Invalid PRO_PLAN_BASE_AMOUNT_PAISE ("${raw}"); must be an integer >= 100 (₹1.00). Falling back to 49900 (₹499.00).`,
+      );
+      return 49900;
+    }
+    return parsed;
+  })(),
+  proPlanGstRatePercent: (() => {
+    const raw = process.env.PRO_PLAN_GST_RATE_PERCENT;
+    if (raw === undefined || raw === null || String(raw).trim() === "") return 18;
+    const parsed = Number.parseFloat(String(raw).trim());
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+      console.warn(
+        `⚠️  Invalid PRO_PLAN_GST_RATE_PERCENT ("${raw}"); must be between 0 and 100. Falling back to 18.`,
+      );
+      return 18;
+    }
+    return parsed;
+  })(),
+
   newUserWarmupDays: Number.parseInt(process.env.NEW_USER_WARMUP_DAYS || "2", 10) || 2,
   newUserDailyLimit: Number.parseInt(process.env.NEW_USER_DAILY_LIMIT || "20", 10) || 20,
 };
