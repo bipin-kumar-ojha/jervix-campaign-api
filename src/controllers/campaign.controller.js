@@ -56,6 +56,55 @@ import {
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PROGRESS_FLUSH_INTERVAL = 10;
 
+const isSuperAdminUser = (user) => {
+  if (!user) return false;
+  const email = trimString(user.email).toLowerCase();
+  return user.isSuperAdmin === true && email === env.superAdminEmail;
+};
+
+const getNewUserWarmupDays = () => {
+  const parsed = Number.parseInt(process.env.NEW_USER_WARMUP_DAYS || String(env.newUserWarmupDays || 2), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 2;
+};
+
+const getNewUserDailyLimit = () => {
+  const parsed = Number.parseInt(process.env.NEW_USER_DAILY_LIMIT || String(env.newUserDailyLimit || 20), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 20;
+};
+
+export const getNewUserWarmupState = (user, now = new Date()) => {
+  const warmupDays = getNewUserWarmupDays();
+  const warmupDailyLimit = getNewUserDailyLimit();
+
+  if (isSuperAdminUser(user) || warmupDays <= 0 || !user?.createdAt) {
+    return {
+      isWarmup: false,
+      warmupDays,
+      warmupDailyLimit,
+      warmupEndsAt: null,
+    };
+  }
+
+  const createdMs = new Date(user.createdAt).getTime();
+  if (Number.isNaN(createdMs)) {
+    return {
+      isWarmup: false,
+      warmupDays,
+      warmupDailyLimit,
+      warmupEndsAt: null,
+    };
+  }
+
+  const endsAtMs = createdMs + warmupDays * 24 * 60 * 60 * 1000;
+  const isWarmup = now.getTime() < endsAtMs;
+  return {
+    isWarmup,
+    warmupDays,
+    warmupDailyLimit,
+    warmupEndsAt: isWarmup ? new Date(endsAtMs).toISOString() : null,
+  };
+};
+
 const getCampaignSendConcurrency = () => {
   const parsed = Number.parseInt(process.env.CAMPAIGN_SEND_CONCURRENCY || "3", 10);
   if (!Number.isFinite(parsed) || parsed < 1) return 3;
@@ -1216,6 +1265,31 @@ export const sendTestCampaignEmail = asyncHandler(async (req, res) => {
     throw new ApiError(400, "subject and htmlContent are required");
   }
 
+  const warmup = getNewUserWarmupState(req.user);
+  if (warmup.isWarmup) {
+    const usedToday = await sumSentTodayFromHistory(buildTenantFilter(req.user, "ownerId"));
+    const remainingToday = Math.max(0, warmup.warmupDailyLimit - usedToday);
+    if (remainingToday < 1) {
+      await logActivity({
+        userId: req.user._id,
+        action: "WARMUP_DAILY_LIMIT_BLOCKED",
+        category: "campaign",
+        status: "blocked",
+        statusCode: 429,
+        resource: "EmailCampaign",
+        description: `New account daily limit reached (${usedToday}/${warmup.warmupDailyLimit}) during test send`,
+        metadata: { usedToday, dailyLimit: warmup.warmupDailyLimit, warmupEndsAt: warmup.warmupEndsAt },
+        req,
+      });
+      throw new ApiError(
+        429,
+        `New account limit reached: you can send up to ${warmup.warmupDailyLimit} emails per day during your first ${warmup.warmupDays} days. Please try again tomorrow.`,
+        true,
+        "DAILY_LIMIT_EXCEEDED",
+      );
+    }
+  }
+
   const sampleUnsubscribeUrl = buildUnsubscribeUrl({
     email: testEmail,
     token: createUnsubscribeToken({
@@ -1340,24 +1414,6 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
 
   const sender = resolveSenderConfig(req.body, req.user);
 
-  const campaign = await EmailCampaign.create({
-    ownerId: req.user._id,
-    ...tenantCreateFields(req.user),
-    campaignTitle,
-    senderName: sender.senderName,
-    senderEmail: sender.senderEmail,
-    subject,
-    htmlContent,
-    total: validRecipients.length,
-    sent: 0,
-    failed: 0,
-    skipped: 0,
-    status: "Sending",
-    recipients: validRecipients,
-    sentAt: new Date(),
-    createdBy: req.user._id,
-  });
-
   let sentCount = 0;
   let failedCount = 0;
   let skippedCount = 0;
@@ -1414,12 +1470,62 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
         deliverableEntries.push(entry);
       }
     }
-
-    if (noMxRecipients.length > 0) {
-      syncBouncedLeadsFromRecipients(campaign, noMxRecipients).catch(() => null);
-    }
   } else {
     deliverableEntries.push(...candidateEntries);
+  }
+
+  const warmup = getNewUserWarmupState(req.user);
+  if (warmup.isWarmup && deliverableEntries.length > 0) {
+    const usedToday = await sumSentTodayFromHistory(tenantFilter);
+    const remainingToday = Math.max(0, warmup.warmupDailyLimit - usedToday);
+
+    if (deliverableEntries.length > remainingToday) {
+      await logActivity({
+        userId: req.user._id,
+        action: "WARMUP_DAILY_LIMIT_BLOCKED",
+        category: "campaign",
+        status: "blocked",
+        statusCode: 429,
+        resource: "EmailCampaign",
+        description: `Blocked campaign send (${deliverableEntries.length} email(s)) — ${remainingToday} remaining of ${warmup.warmupDailyLimit}/day warm-up limit`,
+        metadata: {
+          attempted: deliverableEntries.length,
+          usedToday,
+          remainingToday,
+          dailyLimit: warmup.warmupDailyLimit,
+          warmupEndsAt: warmup.warmupEndsAt,
+        },
+        req,
+      });
+
+      const msg = remainingToday === 0
+        ? `New account limit reached: you can send up to ${warmup.warmupDailyLimit} emails per day during your first ${warmup.warmupDays} days. Please try again tomorrow.`
+        : `New account limit: you can only send ${remainingToday} more email(s) today (max ${warmup.warmupDailyLimit}/day for your first ${warmup.warmupDays} days). You tried to send ${deliverableEntries.length}.`;
+
+      throw new ApiError(429, msg, true, "DAILY_LIMIT_EXCEEDED");
+    }
+  }
+
+  const campaign = await EmailCampaign.create({
+    ownerId: req.user._id,
+    ...tenantCreateFields(req.user),
+    campaignTitle,
+    senderName: sender.senderName,
+    senderEmail: sender.senderEmail,
+    subject,
+    htmlContent,
+    total: validRecipients.length,
+    sent: 0,
+    failed: 0,
+    skipped: skippedCount,
+    status: "Sending",
+    recipients: updatedRecipients,
+    sentAt: new Date(),
+    createdBy: req.user._id,
+  });
+
+  if (noMxRecipients.length > 0) {
+    syncBouncedLeadsFromRecipients(campaign, noMxRecipients).catch(() => null);
   }
 
   const campaignTag = `campaign:${campaign._id}`;
@@ -1625,10 +1731,31 @@ const sumSentTodayFromHistory = async (tenantFilter, now = new Date()) => {
 };
 
 export const getCampaignQuota = asyncHandler(async (req, res) => {
-  const dailyLimit = getBrevoDailyLimit();
   const now = new Date();
-  const todayIso = now.toISOString().slice(0, 10);
   const updatedAt = now.toISOString();
+  const superAdmin = isSuperAdminUser(req.user);
+
+  // Non-superadmin users must NEVER see actual global Brevo remaining credits
+  if (!superAdmin) {
+    const warmup = getNewUserWarmupState(req.user, now);
+    const usedToday = await sumSentTodayFromHistory(buildTenantFilter(req.user, "ownerId"), now);
+    const dailyLimit = warmup.isWarmup ? warmup.warmupDailyLimit : getBrevoDailyLimit();
+    const remainingToday = Math.max(0, dailyLimit - usedToday);
+
+    return res.status(200).json({
+      dailyLimit,
+      usedToday,
+      remainingToday,
+      source: warmup.isWarmup ? "warmup" : "workspace",
+      isWarmup: warmup.isWarmup,
+      warmupDays: warmup.warmupDays,
+      warmupEndsAt: warmup.warmupEndsAt,
+      updatedAt,
+    });
+  }
+
+  const dailyLimit = getBrevoDailyLimit();
+  const todayIso = now.toISOString().slice(0, 10);
 
   if (process.env.BREVO_API_KEY?.trim()) {
     const [accountResult, reportResult] = await Promise.allSettled([
@@ -1656,6 +1783,8 @@ export const getCampaignQuota = asyncHandler(async (req, res) => {
           remainingToday,
           source: "brevo",
           planType: selectedPlan.type || "free",
+          isWarmup: false,
+          warmupEndsAt: null,
           updatedAt,
         });
       }
@@ -1671,6 +1800,8 @@ export const getCampaignQuota = asyncHandler(async (req, res) => {
         remainingToday,
         source: "brevo",
         planType: "free",
+        isWarmup: false,
+        warmupEndsAt: null,
         updatedAt,
       });
     }
@@ -1685,6 +1816,8 @@ export const getCampaignQuota = asyncHandler(async (req, res) => {
     remainingToday,
     source: "history",
     planType: "free",
+    isWarmup: false,
+    warmupEndsAt: null,
     updatedAt,
   });
 });

@@ -118,4 +118,7 @@ export const env = {
   razorpayKeyId: (process.env.RAZORPAY_KEY_ID || "").trim(),
   razorpayKeySecret: (process.env.RAZORPAY_KEY_SECRET || "").trim(),
   razorpayWebhookSecret: (process.env.RAZORPAY_WEBHOOK_SECRET || "").trim(),
+
+  newUserWarmupDays: Number.parseInt(process.env.NEW_USER_WARMUP_DAYS || "2", 10) || 2,
+  newUserDailyLimit: Number.parseInt(process.env.NEW_USER_DAILY_LIMIT || "20", 10) || 20,
 };
