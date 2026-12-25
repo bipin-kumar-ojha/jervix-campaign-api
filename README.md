@@ -79,8 +79,9 @@ All auth endpoints support both `Authorization: Bearer <token>` and HTTP-only co
 - `POST /templates` — Create template (`name`, `subject`, `htmlContent`)
 - `PUT /templates/:id` — Update template
 - `DELETE /templates/:id` — Delete template (protects `isDefault: true`)
+- `POST /validate-emails` — Pre-check recipient emails (syntax + cached DNS/MX lookup) and return `{ success, summary, valid, invalid }` before sending
 - `POST /test` — Send test email with sample merge tags (`Rohan Verma`, `FinScale Labs`, sample `{{unsubscribe_url}}`) and `List-Unsubscribe` header
-- `POST /send` — Batch-dispatch campaign (batches of 5, deduplicated, skips `unsubscribed: true` contacts with `status: "Skipped"`, merges per-recipient `{{unsubscribe_url}}`, sends `List-Unsubscribe` / `List-Unsubscribe-Post` headers, per-recipient error isolation, 2 MB JSON limit)
+- `POST /send` — Send campaign (concurrency `3` default to avoid Brevo `429`s, pacing delay, skips `unsubscribed: true`, `bounced: true`, and dead/no-MX domains automatically, merges per-recipient `{{unsubscribe_url}}`, sends `List-Unsubscribe` / `List-Unsubscribe-Post` headers, flushes progress every 10 sends, 2 MB JSON limit)
 - `POST /webhooks/brevo` — **Public** Brevo transactional webhook receiver (optional `BREVO_WEBHOOK_SECRET` via `x-brevo-webhook-secret` header or `?secret=` query param). Updates recipient status live (`Delivered`, `Opened`, `First opening`, `Clicked`, `Bounced`, `Blocked`, `Deferred`, `Spam`, `Unsubscribed`) and syncs unsubscribes to `CampaignLead`.
 - `GET /quota` — Return remaining daily Brevo email credits (`dailyLimit`, `usedToday`, `remainingToday`, `source`, `planType`, `updatedAt`); falls back to MongoDB daily history if Brevo APIs are unavailable
 - `GET /history` — List campaign history newest-first with real Brevo engagement/delivery counters

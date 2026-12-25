@@ -24,6 +24,7 @@ import {
   unsubscribeCampaignLead,
   updateCampaignLead,
   updateEmailTemplate,
+  validateCampaignEmails,
 } from "../controllers/campaign.controller.js";
 
 const router = express.Router();
@@ -235,6 +236,17 @@ router.post("/templates", templateBodyValidation, validateRequest, createEmailTe
 router.put("/templates/:id", idParamValidation, templateBodyValidation, validateRequest, updateEmailTemplate);
 router.delete("/templates/:id", idParamValidation, validateRequest, deleteEmailTemplate);
 
+const validateEmailsValidation = [
+  body().custom((payload = {}) => {
+    const list = payload.emails ?? payload.recipients;
+    if (!Array.isArray(list) || list.length === 0 || list.length > 1000) {
+      throw new Error("emails (or recipients) must be a non-empty array (max 1000)");
+    }
+    return true;
+  }),
+];
+
+router.post("/validate-emails", validateEmailsValidation, validateRequest, validateCampaignEmails);
 router.post("/test", sendTestValidation, validateRequest, sendTestCampaignEmail);
 router.post("/send", sendCampaignValidation, validateRequest, launchEmailCampaign);
 

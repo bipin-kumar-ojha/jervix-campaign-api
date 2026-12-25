@@ -23,11 +23,11 @@ const parseRetryAfterMs = (response) => {
   if (!raw) return 0;
   const seconds = Number(raw);
   if (Number.isFinite(seconds) && seconds > 0) {
-    return Math.min(seconds * 1000, 5000);
+    return Math.min(seconds * 1000, 10000);
   }
   const dateMs = Date.parse(raw);
   if (!Number.isNaN(dateMs)) {
-    return Math.min(Math.max(0, dateMs - Date.now()), 5000);
+    return Math.min(Math.max(0, dateMs - Date.now()), 10000);
   }
   return 0;
 };
@@ -248,7 +248,7 @@ const sendWithBrevo = async (
         if (!canRetry) {
           throw err;
         }
-        const backoffMs = err.retryAfterMs || (attempt === 0 ? 400 : 1000);
+        const backoffMs = err.retryAfterMs || (attempt === 0 ? 1000 : attempt === 1 ? 2500 : 5000);
         await sleep(backoffMs);
       }
     }

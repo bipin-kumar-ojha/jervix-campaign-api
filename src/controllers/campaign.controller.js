@@ -17,10 +17,16 @@ import { logAudit } from "../services/audit.service.js";
 import { logActivity } from "../services/activityLog.service.js";
 import {
   applyEventsToCampaign,
+  isPermanentBounceRecipient,
   normalizeBrevoEvent,
+  syncBouncedLeadsFromRecipients,
   syncCampaignsBatchWithBrevo,
   syncCampaignWithBrevo,
 } from "../services/brevoEvents.service.js";
+import {
+  isMxCheckEnabled,
+  validateEmailsBatch,
+} from "../utils/emailValidator.util.js";
 
 const AUTO_SYNC_TTL_MS = 2 * 60 * 1000;
 const isCampaignSyncStale = (campaign, forceSync = false) => {
@@ -45,10 +51,20 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PROGRESS_FLUSH_INTERVAL = 10;
 
 const getCampaignSendConcurrency = () => {
-  const parsed = Number.parseInt(process.env.CAMPAIGN_SEND_CONCURRENCY || "10", 10);
-  if (!Number.isFinite(parsed) || parsed < 1) return 10;
+  const parsed = Number.parseInt(process.env.CAMPAIGN_SEND_CONCURRENCY || "3", 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return 3;
   return Math.min(parsed, 20);
 };
+
+const getCampaignSendDelayMs = () => {
+  if (process.env.CAMPAIGN_SEND_DELAY_MS !== undefined) {
+    const parsed = Number.parseInt(process.env.CAMPAIGN_SEND_DELAY_MS, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, 2000) : 0;
+  }
+  return process.env.NODE_ENV === "test" ? 0 : 150;
+};
+
+const delayMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const DEFAULT_PROMO_TEMPLATE = {
   name: "Free Single-Page Website – Valid till 31st Dec 2026",
@@ -1020,6 +1036,27 @@ export const sendTestCampaignEmail = asyncHandler(async (req, res) => {
   });
 });
 
+export const validateCampaignEmails = asyncHandler(async (req, res) => {
+  const rawList = Array.isArray(req.body.emails)
+    ? req.body.emails
+    : Array.isArray(req.body.recipients)
+      ? req.body.recipients
+      : [];
+
+  if (rawList.length === 0) {
+    throw new ApiError(400, "emails (or recipients) must be a non-empty array");
+  }
+
+  const result = await validateEmailsBatch(rawList);
+
+  res.status(200).json({
+    success: true,
+    summary: result.summary,
+    valid: result.valid,
+    invalid: result.invalid,
+  });
+});
+
 export const launchEmailCampaign = asyncHandler(async (req, res) => {
   const campaignTitle = trimString(req.body.campaignTitle);
   const subject = trimString(req.body.subject);
@@ -1051,17 +1088,26 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
   }
 
   const tenantFilter = buildTenantFilter(req.user, "ownerId");
-  const unsubscribedLeads = await CampaignLead.find({
+  const suppressedLeads = await CampaignLead.find({
     ...tenantFilter,
     email: { $in: validRecipients.map((recipient) => recipient.email) },
-    unsubscribed: true,
+    $or: [{ unsubscribed: true }, { bounced: true }],
   })
-    .select("email")
+    .select("email unsubscribed bounced bounceReason")
     .lean();
 
-  const unsubscribedEmails = new Set(
-    unsubscribedLeads.map((lead) => trimString(lead.email).toLowerCase()).filter(Boolean),
-  );
+  const unsubscribedEmails = new Set();
+  const bouncedReasonByEmail = new Map();
+
+  for (const lead of suppressedLeads) {
+    const email = trimString(lead.email).toLowerCase();
+    if (!email) continue;
+    if (lead.bounced === true) {
+      bouncedReasonByEmail.set(email, trimString(lead.bounceReason));
+    } else {
+      unsubscribedEmails.add(email);
+    }
+  }
 
   const sender = resolveSenderConfig(req.body, req.user);
 
@@ -1087,7 +1133,7 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
   let failedCount = 0;
   let skippedCount = 0;
   const updatedRecipients = [...validRecipients];
-  const deliverableEntries = [];
+  const candidateEntries = [];
 
   for (let index = 0; index < validRecipients.length; index += 1) {
     const recipient = validRecipients[index];
@@ -1098,13 +1144,58 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
         status: "Skipped",
         detail: "Skipped: recipient unsubscribed",
       };
+    } else if (bouncedReasonByEmail.has(recipient.email)) {
+      skippedCount += 1;
+      const reason = bouncedReasonByEmail.get(recipient.email);
+      updatedRecipients[index] = {
+        ...recipient,
+        status: "Skipped",
+        detail: reason
+          ? `Skipped: previously bounced (${reason})`
+          : "Skipped: recipient previously bounced",
+      };
     } else {
-      deliverableEntries.push({ recipient, index });
+      candidateEntries.push({ recipient, index });
     }
+  }
+
+  const deliverableEntries = [];
+  const noMxRecipients = [];
+
+  if (candidateEntries.length > 0 && isMxCheckEnabled()) {
+    const mxResult = await validateEmailsBatch(candidateEntries.map((entry) => entry.recipient.email));
+    for (const entry of candidateEntries) {
+      const check = mxResult.byEmail.get(entry.recipient.email);
+      if (check && !check.valid && (check.code === "no_mx" || check.code === "invalid_syntax")) {
+        skippedCount += 1;
+        const skipDetail = check.reason || "Invalid domain (no MX record)";
+        updatedRecipients[entry.index] = {
+          ...entry.recipient,
+          status: "Skipped",
+          detail: `Skipped: ${skipDetail}`,
+        };
+        noMxRecipients.push({
+          ...entry.recipient,
+          status: "Bounced",
+          brevoEvent: "softBounces",
+          detail: skipDetail,
+          bouncedAt: new Date(),
+        });
+      } else {
+        deliverableEntries.push(entry);
+      }
+    }
+
+    if (noMxRecipients.length > 0) {
+      syncBouncedLeadsFromRecipients(campaign, noMxRecipients).catch(() => null);
+    }
+  } else {
+    deliverableEntries.push(...candidateEntries);
   }
 
   const campaignTag = `campaign:${campaign._id}`;
   const concurrency = Math.min(getCampaignSendConcurrency(), Math.max(1, deliverableEntries.length));
+  const sendDelayMs = getCampaignSendDelayMs();
   const allowBulkSmtpFallback =
     !process.env.BREVO_API_KEY?.trim()
     || process.env.BULK_SMTP_FALLBACK === "true";
@@ -1198,6 +1289,10 @@ export const launchEmailCampaign = asyncHandler(async (req, res) => {
       if (completedSinceFlush >= PROGRESS_FLUSH_INTERVAL) {
         completedSinceFlush = 0;
         await flushProgress();
+      }
+
+      if (sendDelayMs > 0 && nextCursor < deliverableEntries.length) {
+        await delayMs(sendDelayMs);
       }
     }
   };
@@ -1563,6 +1658,26 @@ export const handleBrevoWebhook = asyncHandler(async (req, res) => {
           lastSyncedAt: new Date(),
         },
       });
+    }
+
+    if (
+      normalized.status === "Bounced"
+      && normalized.email
+      && isPermanentBounceRecipient({
+        status: "Bounced",
+        brevoEvent: normalized.rawEvent,
+        detail: normalized.detail,
+      })
+    ) {
+      await syncBouncedLeadsFromRecipients(campaign, [
+        {
+          email: normalized.email,
+          status: "Bounced",
+          brevoEvent: normalized.rawEvent,
+          detail: normalized.detail,
+          bouncedAt: normalized.eventDate,
+        },
+      ]).catch(() => null);
     }
 
     if (normalized.status === "Unsubscribed" && (campaign.organizationId || campaign.ownerId) && normalized.email) {

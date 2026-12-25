@@ -1,5 +1,83 @@
+import mongoose from "mongoose";
 import { EmailCampaign } from "../models/emailCampaign.model.js";
+import { CampaignLead } from "../models/campaignLead.model.js";
 import { fetchBrevoEvents } from "./mail.service.js";
+
+const PERMANENT_BOUNCE_REASON_REGEX =
+  /unable to find mx|no mx|domain.*does not exist|host.*not found|user.*does not exist|mailbox.*unavailable|recipient.*not found|invalid.*domain|access denied/i;
+
+export const isPermanentBounceRecipient = (recipient) => {
+  if (!recipient || recipient.status !== "Bounced") return false;
+  const rawEvent = String(recipient.brevoEvent || "").toLowerCase().replace(/[\s_-]+/g, "");
+  if (rawEvent === "hardbounce" || rawEvent === "hardbounces") return true;
+  const detail = String(recipient.detail || "").trim();
+  if (/^hard\s*bounce/i.test(detail)) return true;
+  return PERMANENT_BOUNCE_REASON_REGEX.test(detail);
+};
+
+export const syncBouncedLeadsFromRecipients = async (campaign, recipients = []) => {
+  const canPersist =
+    mongoose.connection.readyState === 1
+    || CampaignLead.findOneAndUpdate !== mongoose.Model.findOneAndUpdate;
+  if (!canPersist || !campaign) return 0;
+
+  const ownerId = campaign.ownerId || null;
+  const organizationId = campaign.organizationId || null;
+  if (!ownerId && !organizationId) return 0;
+
+  const seen = new Set();
+  const permanentBounces = [];
+  for (const r of recipients) {
+    const email = String(r?.email || "").trim().toLowerCase();
+    if (!email || seen.has(email) || !isPermanentBounceRecipient(r)) continue;
+    seen.add(email);
+    permanentBounces.push({
+      email,
+      name: String(r?.name || "").trim(),
+      businessName: String(r?.businessName || "").trim(),
+      bounceReason: String(r?.detail || "Permanent bounce").trim().slice(0, 500),
+      bounceStatus: /mx/i.test(String(r?.detail || ""))
+        ? "No MX"
+        : "Bounced",
+      bouncedAt: r?.bouncedAt ? new Date(r.bouncedAt) : r?.lastEventAt ? new Date(r.lastEventAt) : new Date(),
+    });
+  }
+
+  let synced = 0;
+  for (const entry of permanentBounces) {
+    const matchFilter = organizationId
+      ? { organizationId, email: entry.email }
+      : { ownerId, email: entry.email };
+    try {
+      await CampaignLead.findOneAndUpdate(
+        matchFilter,
+        {
+          $set: {
+            bounced: true,
+            emailStatus: "bounced",
+            bounceStatus: entry.bounceStatus,
+            bounceReason: entry.bounceReason,
+            bouncedAt: Number.isNaN(entry.bouncedAt.getTime()) ? new Date() : entry.bouncedAt,
+          },
+          $setOnInsert: {
+            ...(ownerId ? { ownerId } : {}),
+            ...(organizationId ? { organizationId } : {}),
+            email: entry.email,
+            name: entry.name,
+            businessName: entry.businessName,
+            source: "Bounce Sync",
+          },
+        },
+        { upsert: true },
+      );
+      synced += 1;
+    } catch {
+      // Best-effort bounce suppression sync; never fail campaign history reads
+    }
+  }
+
+  return synced;
+};
 
 const EVENT_STATUS_MAP = {
   request: { status: "Sent", label: "Sent", rank: 1 },
@@ -377,6 +455,8 @@ export const syncCampaignWithBrevo = async (campaign) => {
     { new: true },
   );
 
+  await syncBouncedLeadsFromRecipients(campaign, recipients);
+
   return {
     campaign: updated || {
       ...(typeof campaign.toObject === "function" ? campaign.toObject() : campaign),
@@ -423,6 +503,10 @@ export const syncCampaignsBatchWithBrevo = async (campaigns = []) => {
       },
       { new: false },
     );
+
+    if (updatedEventsCount > 0) {
+      await syncBouncedLeadsFromRecipients(campaign, recipients);
+    }
 
     const baseObj = typeof campaign.toObject === "function" ? campaign.toObject() : campaign;
     synced.push({
