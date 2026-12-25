@@ -12,6 +12,7 @@ import {
   getPaymentHistory,
   handleRazorpayWebhook,
   reconcileOwnOrder,
+  recordInvoiceDownloaded,
   verifyPayment,
 } from "../controllers/payment.controller.js";
 
@@ -69,5 +70,6 @@ router.get("/history", authMiddleware, historyQueryValidation, validateRequest, 
 router.post("/create-order", authMiddleware, createOrderRateLimiter, createOrder);
 router.post("/verify", authMiddleware, verifyPaymentRateLimiter, verifyPaymentValidation, validateRequest, verifyPayment);
 router.post("/reconcile", authMiddleware, verifyPaymentRateLimiter, reconcileOwnOrder);
+router.post("/:orderId/invoice-downloaded", authMiddleware, recordInvoiceDownloaded);
 
 export default router;

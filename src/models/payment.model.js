@@ -268,6 +268,30 @@ const paymentSchema = new mongoose.Schema(
       default: "",
     },
 
+    // Invoice download tracking
+    invoiceDownloaded: {
+      type: Boolean,
+      default: false,
+    },
+    invoiceDownloadedAt: {
+      type: Date,
+      default: null,
+    },
+    invoiceDownloadCount: {
+      type: Number,
+      default: 0,
+    },
+    invoiceLastFormat: {
+      type: String,
+      enum: ["pdf", "html", "print", null],
+      default: null,
+    },
+    invoiceLastDownloadedBy: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
     metadata: {
       type: Object,
       default: {},

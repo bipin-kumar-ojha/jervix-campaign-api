@@ -83,6 +83,10 @@ const formatPaymentRecord = (doc) => {
     planStartedAt: derivedStart,
     planValidTill: derivedValidTill,
     failureReason: doc.failureReason || doc.metadata?.errorDescription || null,
+    invoiceDownloaded: Boolean(doc.invoiceDownloaded),
+    invoiceDownloadedAt: doc.invoiceDownloadedAt || null,
+    invoiceDownloadCount: Number(doc.invoiceDownloadCount || 0),
+    invoiceLastFormat: doc.invoiceLastFormat || null,
   };
 };
 
@@ -107,7 +111,9 @@ export const getPaymentHistory = asyncHandler(async (req, res) => {
     .select(
       "userId organizationId razorpayOrderId razorpayPaymentId plan " +
       "amount baseAmount gstRatePercent gstAmount currency " +
-      "status method paidAt planStartedAt planValidTill failureReason metadata createdAt updatedAt",
+      "status method paidAt planStartedAt planValidTill failureReason " +
+      "invoiceDownloaded invoiceDownloadedAt invoiceDownloadCount invoiceLastFormat " +
+      "metadata createdAt updatedAt",
     )
     .sort({ createdAt: -1 })
     .limit(limit)
@@ -814,6 +820,70 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
   });
 
   return res.status(200).json({ success: true, received: true, handled: false });
+});
+
+export const recordInvoiceDownloaded = asyncHandler(async (req, res) => {
+  const orderId = String(req.params.orderId || "").trim();
+  if (!orderId) {
+    throw new ApiError(400, "orderId is required");
+  }
+
+  const rawFormat = String(req.body?.format || "pdf").trim().toLowerCase();
+  const format = ["pdf", "html", "print"].includes(rawFormat) ? rawFormat : "pdf";
+
+  const existing = await Payment.findOne({ razorpayOrderId: orderId }).lean();
+  if (!existing) {
+    throw new ApiError(404, "Payment order not found");
+  }
+
+  const email = String(req.user?.email || "").trim().toLowerCase();
+  const isSuperAdmin = req.user?.isSuperAdmin === true && email === env.superAdminEmail;
+  const isOwner = String(existing.userId) === String(req.user._id);
+
+  if (!isOwner && !isSuperAdmin) {
+    throw new ApiError(403, "Forbidden: invoice does not belong to this user");
+  }
+
+  const now = new Date();
+  const updated = await Payment.findOneAndUpdate(
+    { razorpayOrderId: orderId },
+    {
+      $set: {
+        invoiceDownloaded: true,
+        invoiceDownloadedAt: now,
+        invoiceLastFormat: format,
+        invoiceLastDownloadedBy: email || null,
+      },
+      $inc: { invoiceDownloadCount: 1 },
+    },
+    { new: true },
+  ).lean();
+
+  await recordPaymentEvent({
+    payment: existing._id || null,
+    userId: existing.userId,
+    organizationId: existing.organizationId || null,
+    razorpayOrderId: orderId,
+    razorpayPaymentId: existing.razorpayPaymentId || "",
+    eventType: "INVOICE_DOWNLOADED",
+    source: isSuperAdmin && !isOwner ? "admin" : "client",
+    severity: "info",
+    status: existing.status || "paid",
+    amount: existing.amount ?? null,
+    currency: existing.currency || PRO_PLAN_CURRENCY,
+    message: `Invoice downloaded (${format.toUpperCase()}) for order ${orderId} by ${email || req.user._id}`,
+    payload: { format, downloadedBy: email, count: updated?.invoiceDownloadCount ?? 1 },
+    req,
+  });
+
+  res.status(200).json({
+    success: true,
+    orderId,
+    invoiceDownloaded: true,
+    invoiceDownloadedAt: updated?.invoiceDownloadedAt || now,
+    invoiceDownloadCount: Number(updated?.invoiceDownloadCount ?? 1),
+    invoiceLastFormat: updated?.invoiceLastFormat || format,
+  });
 });
 
 // Helper re-exported for admin payment investigation endpoints

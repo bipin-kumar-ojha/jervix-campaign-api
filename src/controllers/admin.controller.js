@@ -112,6 +112,11 @@ const formatAdminPayment = (doc, customer = null) => {
     disputeReason: doc.disputeReason || null,
     securityFlags,
     isFlagged: Boolean(doc.disputed || securityFlags.length > 0 || doc.status === "authorized"),
+    invoiceDownloaded: Boolean(doc.invoiceDownloaded),
+    invoiceDownloadedAt: doc.invoiceDownloadedAt || null,
+    invoiceDownloadCount: Number(doc.invoiceDownloadCount || 0),
+    invoiceLastFormat: doc.invoiceLastFormat || null,
+    invoiceLastDownloadedBy: doc.invoiceLastDownloadedBy || null,
     ip: doc.ip || "",
     userAgent: doc.userAgent || "",
     createdAt: doc.createdAt || null,
@@ -244,7 +249,9 @@ export const listAdminUsers = asyncHandler(async (req, res) => {
         .select(
           "userId razorpayOrderId razorpayPaymentId plan " +
           "amount baseAmount gstRatePercent gstAmount currency " +
-          "status method paidAt planStartedAt planValidTill failureReason metadata createdAt",
+          "status method paidAt planStartedAt planValidTill failureReason " +
+          "invoiceDownloaded invoiceDownloadedAt invoiceDownloadCount invoiceLastFormat invoiceLastDownloadedBy " +
+          "metadata createdAt",
         )
         .sort({ createdAt: -1 })
         .lean();

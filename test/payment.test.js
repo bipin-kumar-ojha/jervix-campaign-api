@@ -986,3 +986,96 @@ test("Reconcile recovers deducted captured payment and superadmin payment ledger
     PaymentEvent.find = origEventFind;
   }
 });
+
+test("POST /api/v1/payments/:orderId/invoice-downloaded tracks downloads for owner and superadmin and blocks others", async () => {
+  const origUserFindOne = User.findOne;
+  const origPaymentFindOne = Payment.findOne;
+  const origPaymentUpdate = Payment.findOneAndUpdate;
+  const origEventCreate = PaymentEvent.create;
+
+  const doc = {
+    _id: "665200000000000000007401",
+    userId: approvedUnpaidUser._id,
+    organizationId: approvedUnpaidUser.organizationId,
+    razorpayOrderId: "order_inv_001",
+    razorpayPaymentId: "pay_inv_001",
+    amount: 58882,
+    currency: "INR",
+    status: "paid",
+    invoiceDownloaded: false,
+    invoiceDownloadCount: 0,
+  };
+  const loggedEvents = [];
+
+  Payment.findOne = () => makeQueryChain(doc);
+  Payment.findOneAndUpdate = (f, u) => {
+    if (u.$set) Object.assign(doc, u.$set);
+    if (u.$inc?.invoiceDownloadCount) doc.invoiceDownloadCount += u.$inc.invoiceDownloadCount;
+    return makeQueryChain(doc);
+  };
+  PaymentEvent.create = async (ev) => {
+    loggedEvents.push(ev);
+    return ev;
+  };
+
+  try {
+    // Unauth -> 401
+    const unauth = await invokeApp({
+      method: "POST",
+      url: "/api/v1/payments/order_inv_001/invoice-downloaded",
+      body: { format: "pdf" },
+    });
+    assert.equal(unauth.status, 401);
+
+    // Other user -> 403
+    const otherUser = { ...approvedUnpaidUser, _id: "665200000000000000009998", email: "other@acme.com" };
+    User.findOne = () => makeQueryChain(otherUser);
+    const forbidden = await invokeApp({
+      method: "POST",
+      url: "/api/v1/payments/order_inv_001/invoice-downloaded",
+      headers: { Authorization: `Bearer ${signAccessToken(otherUser._id)}` },
+      body: { format: "pdf" },
+    });
+    assert.equal(forbidden.status, 403);
+
+    // Owner downloads PDF
+    User.findOne = () => makeQueryChain(approvedUnpaidUser);
+    const ownerRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/payments/order_inv_001/invoice-downloaded",
+      headers: { Authorization: `Bearer ${signAccessToken(approvedUnpaidUser._id)}` },
+      body: { format: "pdf" },
+    });
+    assert.equal(ownerRes.status, 200);
+    assert.equal(ownerRes.json.invoiceDownloaded, true);
+    assert.equal(ownerRes.json.invoiceDownloadCount, 1);
+    assert.equal(ownerRes.json.invoiceLastFormat, "pdf");
+
+    // Superadmin downloads HTML
+    const superAdmin = {
+      ...approvedUnpaidUser,
+      _id: "665200000000000000009599",
+      email: "info@jervix.com",
+      role: "admin",
+      isSuperAdmin: true,
+    };
+    User.findOne = () => makeQueryChain(superAdmin);
+    const adminRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/payments/order_inv_001/invoice-downloaded",
+      headers: { Authorization: `Bearer ${signAccessToken(superAdmin._id)}` },
+      body: { format: "html" },
+    });
+    assert.equal(adminRes.status, 200);
+    assert.equal(adminRes.json.invoiceDownloadCount, 2);
+    assert.equal(adminRes.json.invoiceLastFormat, "html");
+    assert.equal(loggedEvents.length, 2);
+    assert.equal(loggedEvents[0].eventType, "INVOICE_DOWNLOADED");
+    assert.equal(loggedEvents[1].source, "admin");
+  } finally {
+    User.findOne = origUserFindOne;
+    Payment.findOne = origPaymentFindOne;
+    Payment.findOneAndUpdate = origPaymentUpdate;
+    PaymentEvent.create = origEventCreate;
+  }
+});
