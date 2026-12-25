@@ -11,6 +11,7 @@ import { logAudit } from "../services/audit.service.js";
 import { logActivity } from "../services/activityLog.service.js";
 import { sendEmail } from "../services/mail.service.js";
 import { getEffectiveApprovalStatus } from "../utils/approval.util.js";
+import { formatSubscriptionSummary } from "../utils/subscription.util.js";
 import { accountApprovedTemplate } from "../utils/approvalEmail.template.js";
 
 const escapeRegex = (value = "") => String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -53,6 +54,7 @@ const formatAdminUser = (user) => ({
   approvalStatus: getEffectiveApprovalStatus(user),
   approvedAt: user.approvedAt || null,
   approvedBy: user.approvedBy ? String(user.approvedBy) : null,
+  ...formatSubscriptionSummary(user),
   isActive: Boolean(user.isActive),
   lastLoginAt: user.lastLoginAt || null,
   createdAt: user.createdAt || null,
@@ -98,7 +100,8 @@ export const listAdminUsers = asyncHandler(async (req, res) => {
   const users = await User.find(filter)
     .select(
       "name email companyName organizationId role isSuperAdmin approvalStatus " +
-      "approvedAt approvedBy isActive lastLoginAt createdAt updatedAt",
+      "approvedAt approvedBy plan subscriptionStatus planStartedAt planValidTill " +
+      "isActive lastLoginAt createdAt updatedAt",
     )
     .sort({ createdAt: -1 })
     .lean();
@@ -183,7 +186,8 @@ export const updateUserApproval = asyncHandler(async (req, res) => {
   )
     .select(
       "name email companyName organizationId role isSuperAdmin approvalStatus " +
-      "approvedAt approvedBy isActive lastLoginAt createdAt updatedAt",
+      "approvedAt approvedBy plan subscriptionStatus planStartedAt planValidTill " +
+      "isActive lastLoginAt createdAt updatedAt",
     )
     .lean();
 

@@ -8,6 +8,7 @@ import {
   PRO_PLAN_AMOUNT_PAISE,
   PRO_PLAN_CURRENCY,
   PRO_PLAN_ID,
+  computeNextPlanValidTill,
   formatSubscriptionSummary,
   hasActiveSubscription,
 } from "../utils/subscription.util.js";
@@ -22,22 +23,32 @@ import { logActivity } from "../services/activityLog.service.js";
 const getRazorpayKeyId = () =>
   String(process.env.RAZORPAY_KEY_ID || env.razorpayKeyId || "").trim();
 
-const formatPaymentRecord = (doc) => ({
-  id: String(doc._id),
-  _id: doc._id,
-  orderId: doc.razorpayOrderId || "",
-  paymentId: doc.razorpayPaymentId || null,
-  plan: doc.plan || PRO_PLAN_ID,
-  amount: Number(doc.amount ?? PRO_PLAN_AMOUNT_PAISE),
-  currency: String(doc.currency || PRO_PLAN_CURRENCY).toUpperCase(),
-  status: doc.status || "created",
-  method: doc.method || doc.metadata?.method || null,
-  createdAt: doc.createdAt || null,
-  paidAt: doc.paidAt || null,
-  planStartedAt: doc.planStartedAt || null,
-  planValidTill: doc.planValidTill || null,
-  failureReason: doc.failureReason || doc.metadata?.errorDescription || null,
-});
+const formatPaymentRecord = (doc) => {
+  const isPaidLike = doc.status === "paid" || doc.status === "captured";
+  const paidAtDate = doc.paidAt ? new Date(doc.paidAt) : null;
+  const validPaidAt = paidAtDate && !Number.isNaN(paidAtDate.getTime()) ? paidAtDate : null;
+  const derivedStart = doc.planStartedAt || (isPaidLike && validPaidAt ? validPaidAt : null);
+  const derivedValidTill =
+    doc.planValidTill
+    || (isPaidLike && validPaidAt ? computeNextPlanValidTill(null, validPaidAt) : null);
+
+  return {
+    id: String(doc._id),
+    _id: doc._id,
+    orderId: doc.razorpayOrderId || "",
+    paymentId: doc.razorpayPaymentId || null,
+    plan: doc.plan || PRO_PLAN_ID,
+    amount: Number(doc.amount ?? PRO_PLAN_AMOUNT_PAISE),
+    currency: String(doc.currency || PRO_PLAN_CURRENCY).toUpperCase(),
+    status: doc.status || "created",
+    method: doc.method || doc.metadata?.method || null,
+    createdAt: doc.createdAt || null,
+    paidAt: doc.paidAt || null,
+    planStartedAt: derivedStart,
+    planValidTill: derivedValidTill,
+    failureReason: doc.failureReason || doc.metadata?.errorDescription || null,
+  };
+};
 
 export const getPaymentHistory = asyncHandler(async (req, res) => {
   const rawLimit = Number.parseInt(String(req.query.limit || "100"), 10);
@@ -186,13 +197,16 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     req,
   });
 
+  const subscription = formatSubscriptionSummary(result.user);
+
   res.status(200).json({
     success: true,
     message: result.alreadyProcessed
       ? "Payment already verified."
       : "Payment verified and Pro subscription activated.",
     alreadyProcessed: result.alreadyProcessed,
-    subscription: formatSubscriptionSummary(result.user),
+    ...subscription,
+    subscription,
     payment: {
       orderId,
       paymentId,
@@ -200,6 +214,8 @@ export const verifyPayment = asyncHandler(async (req, res) => {
       currency: result.payment?.currency || PRO_PLAN_CURRENCY,
       status: result.payment?.status || "paid",
       paidAt: result.payment?.paidAt || null,
+      planStartedAt: result.payment?.planStartedAt || subscription.planStartedAt || null,
+      planValidTill: result.payment?.planValidTill || subscription.planValidTill || null,
     },
   });
 });

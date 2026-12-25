@@ -108,13 +108,35 @@ export const activateUserSubscription = async ({
   }
 
   // Already paid with same (or recorded) paymentId -> idempotent no-op
+  // (backfill missing validity fields for legacy paid rows without double-extending)
   if (existingPayment && existingPayment.status === "paid") {
     const userDoc = await User.findById(resolvedUserId)
       .select("name email companyName role organizationId isSuperAdmin approvalStatus plan subscriptionStatus planStartedAt planValidTill razorpayOrderId razorpayPaymentId")
       .lean();
+
+    let paymentOut = existingPayment;
+    if (!existingPayment.planStartedAt || !existingPayment.planValidTill) {
+      const basePaidAt = existingPayment.paidAt ? new Date(existingPayment.paidAt) : now;
+      const validBase = Number.isNaN(basePaidAt.getTime()) ? now : basePaidAt;
+      const backfilledStart = existingPayment.planStartedAt || userDoc?.planStartedAt || validBase;
+      const backfilledValidTill =
+        existingPayment.planValidTill
+        || userDoc?.planValidTill
+        || computeNextPlanValidTill(null, validBase);
+      paymentOut = {
+        ...existingPayment,
+        planStartedAt: backfilledStart,
+        planValidTill: backfilledValidTill,
+      };
+      await Payment.updateOne(
+        { _id: existingPayment._id },
+        { $set: { planStartedAt: backfilledStart, planValidTill: backfilledValidTill } },
+      ).catch(() => null);
+    }
+
     return {
       alreadyProcessed: true,
-      payment: existingPayment,
+      payment: paymentOut,
       user: userDoc,
     };
   }

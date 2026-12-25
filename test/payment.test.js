@@ -286,9 +286,15 @@ test("POST /api/v1/payments/verify validates HMAC signature, activates Pro plan,
     });
     assert.equal(okRes.status, 200);
     assert.equal(okRes.json.alreadyProcessed, false);
+    assert.equal(okRes.json.plan, "pro_499");
+    assert.equal(okRes.json.subscriptionStatus, "active");
+    assert.equal(okRes.json.hasActiveSubscription, true);
+    assert.ok(okRes.json.planStartedAt);
+    assert.ok(okRes.json.planValidTill);
     assert.equal(okRes.json.subscription.plan, "pro_499");
     assert.equal(okRes.json.subscription.subscriptionStatus, "active");
     assert.equal(okRes.json.subscription.hasActiveSubscription, true);
+    assert.ok(okRes.json.payment.planValidTill);
     assert.equal(paymentStore.status, "paid");
     assert.equal(userUpdateCount, 1);
 
@@ -509,8 +515,8 @@ test("GET /api/v1/payments/history enforces auth, user isolation, sorting, statu
       method: "upi",
       createdAt: "2026-12-25T18:10:00.000Z",
       paidAt: "2026-12-25T18:10:42.000Z",
-      planStartedAt: "2026-12-25T18:10:42.000Z",
-      planValidTill: "2027-01-24T18:10:42.000Z",
+      planStartedAt: null,
+      planValidTill: null,
       failureReason: null,
       razorpay_signature: "should-never-leak",
     },
