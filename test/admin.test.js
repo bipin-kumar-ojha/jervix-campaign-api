@@ -17,6 +17,7 @@ process.env.MAIL_FROM ||= "Jervix <info@jervix.com>";
 const { default: app } = await import("../src/app.js");
 const { env } = await import("../src/config/env.js");
 const { User } = await import("../src/models/user.model.js");
+const { Payment } = await import("../src/models/payment.model.js");
 const { AuditLog } = await import("../src/models/auditLog.model.js");
 const { buildTenantFilter, tenantCreateFields } = await import("../src/utils/tenantScope.util.js");
 
@@ -187,6 +188,7 @@ test("GET /api/v1/auth/users and /api/v1/admin/users return users array (no pass
   const originals = {
     findOne: User.findOne,
     find: User.find,
+    paymentFind: Payment.find,
   };
 
   let capturedFilter = null;
@@ -209,7 +211,13 @@ test("GET /api/v1/auth/users and /api/v1/admin/users return users array (no pass
             organizationId: "665200000000000000008100",
             role: "owner",
             isSuperAdmin: false,
-            approvalStatus: "pending",
+            approvalStatus: "approved",
+            plan: "pro_499",
+            subscriptionStatus: "active",
+            planStartedAt: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+            planValidTill: new Date(Date.now() + 29 * 24 * 60 * 60 * 1000).toISOString(),
+            razorpayOrderId: "order_adm_1",
+            razorpayPaymentId: "pay_adm_1",
             isActive: true,
             createdAt: "2026-12-23T10:00:00.000Z",
           },
@@ -217,6 +225,27 @@ test("GET /api/v1/auth/users and /api/v1/admin/users return users array (no pass
       },
     };
   };
+  Payment.find = () => ({
+    select() { return this; },
+    sort() { return this; },
+    async lean() {
+      return [
+        {
+          _id: "665200000000000000007501",
+          userId: "665200000000000000009100",
+          razorpayOrderId: "order_adm_1",
+          razorpayPaymentId: "pay_adm_1",
+          plan: "pro_499",
+          amount: 49900,
+          currency: "INR",
+          status: "paid",
+          method: "upi",
+          paidAt: "2026-12-25T18:00:00.000Z",
+          createdAt: "2026-12-25T17:59:00.000Z",
+        },
+      ];
+    },
+  });
 
   try {
     const token = signAccessToken(superAdminUser._id, 0);
@@ -228,7 +257,18 @@ test("GET /api/v1/auth/users and /api/v1/admin/users return users array (no pass
     assert.equal(allRes.json?.data?.length, 1);
     assert.equal(allRes.json?.users?.[0]?.organizationId, "665200000000000000008100");
     assert.equal(allRes.json?.users?.[0]?.password, undefined);
-    assert.equal(allRes.json?.users?.[0]?.approvalStatus, "pending");
+    assert.equal(allRes.json?.users?.[0]?.approvalStatus, "approved");
+    assert.equal(allRes.json?.users?.[0]?.hasActiveSubscription, true);
+    assert.equal(allRes.json?.users?.[0]?.isWarmup, true);
+    assert.equal(allRes.json?.users?.[0]?.razorpayPaymentId, "pay_adm_1");
+    assert.equal(allRes.json?.users?.[0]?.paymentSummary?.totalPayments, 1);
+    assert.equal(allRes.json?.users?.[0]?.paymentSummary?.totalAmountPaidINR, 499);
+    assert.equal(allRes.json?.users?.[0]?.payments?.[0]?.orderId, "order_adm_1");
+    assert.equal(allRes.json?.users?.[0]?.payments?.[0]?.method, "upi");
+    assert.ok(allRes.json?.users?.[0]?.payments?.[0]?.planValidTill);
+    assert.equal(allRes.json?.summary?.totalUsers, 1);
+    assert.equal(allRes.json?.summary?.activeSubscriptions, 1);
+    assert.equal(allRes.json?.summary?.totalRevenueINR, 499);
 
     const pendingRes = await invokeApp({
       method: "GET",
@@ -249,6 +289,7 @@ test("GET /api/v1/auth/users and /api/v1/admin/users return users array (no pass
   } finally {
     User.findOne = originals.findOne;
     User.find = originals.find;
+    Payment.find = originals.paymentFind;
   }
 });
 

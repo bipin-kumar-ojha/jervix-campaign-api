@@ -101,9 +101,15 @@ Stored in its own `client_follow_ups` collection (separate from `campaignleads`)
 
 ### Billing & Razorpay Subscriptions (`/api/v1/payments` and `/api/payments`)
 - `GET /history?status=&limit=&scope=` — **Auth required**. Returns the authenticated user's payment transactions newest-first (`{ success: true, payments: [...] }`, empty array when none; optional `status` filter, `limit` default `100` max `200`; superadmin `info@jervix.com` may pass `?scope=all`).
-- `POST /create-order` — **Auth required** (approved users only). Creates a ₹499 (`49900` paise, `INR`) Razorpay order, stores a `Payment` record (`campaign_payments`) with `status: "created"`, sets `user.razorpayOrderId` & `subscriptionStatus: "pending"` (if not already active), returns `{ success, orderId, amount, currency, keyId }`.
+- `POST /create-order` — **Auth required** (approved users only). Creates a ₹499 + 18% GST (₹89.82) = **₹588.82** (`58882` paise, `INR`) Razorpay order, stores a `Payment` record (`campaign_payments`) with `status: "created"` plus `baseAmount`/`gstRatePercent`/`gstAmount`, sets `user.razorpayOrderId` & `subscriptionStatus: "pending"` (if not already active), returns `{ success, orderId, amount, baseAmount, gstRatePercent, gstAmount, currency, keyId, pricing }`.
 - `POST /verify` — **Auth required**. Verifies HMAC-SHA256 `razorpay_order_id + "|" + razorpay_payment_id` signature, marks `Payment` as `"paid"`, and atomically activates `User` (`plan: "pro_499"`, `subscriptionStatus: "active"`, `planStartedAt`, `planValidTill: +30 days`, `razorpayPaymentId`).
-- `POST /webhook` — **Public (raw body)**. Verifies `x-razorpay-signature` using `RAZORPAY_WEBHOOK_SECRET`, handles `payment.captured` idempotently and `payment.failed` without downgrading already-paid orders.
+- `POST /webhook` — **Public (raw body)**. Verifies `x-razorpay-signature` using `RAZORPAY_WEBHOOK_SECRET`, deduplicates replayed `x-razorpay-event-id` via `campaign_payment_events`, handles `payment.captured`, `order.paid`, `payment.authorized`, `payment.failed`, `refund.created`/`refund.processed`, and `payment.dispute.*` idempotently with amount/currency validation.
+- `POST /reconcile` — **Auth required**. Self-checks a pending order live against Razorpay's API and activates if captured (recovers "money deducted but browser closed").
+
+### Super Admin Payment Ledger & Forensics (`/api/v1/admin/payments`, superadmin only)
+- `GET /` — Full cross-customer Razorpay ledger (`status`, `userId`, `organizationId`, `orderId`, `paymentId`, `flagged`, `search`, `startDate`, `endDate`, `page`, `limit`) with revenue/GST/refund/dispute/flagged KPIs, customer info, and full Razorpay forensics (`vpa`, `bank`, `wallet`, `cardLast4`, `fee`, `tax`, `errorCode`, `errorStep`, `refundId`, `disputeId`, `securityFlags`, `ip`).
+- `GET /:orderId/events` — Immutable chronological `PaymentEvent` audit timeline (`campaign_payment_events`).
+- `POST /:orderId/reconcile` — One-click live reconciliation against Razorpay's API for any order.
 
 Campaign dispatch routes (`POST /api/v1/campaigns/send` and `POST /api/v1/campaigns/test`) require an active subscription via `requireActiveSubscription` (returns `402` with `code: "SUBSCRIPTION_REQUIRED"` when inactive or expired; superadmin `info@jervix.com` bypasses).
 

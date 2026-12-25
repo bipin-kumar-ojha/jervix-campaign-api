@@ -71,7 +71,7 @@ export const authMiddleware = async (req, res, next) => {
       .select(
         "name email companyName role organizationId isSuperAdmin approvalStatus " +
         "approvedAt defaultSenderName defaultSenderEmail tokenVersion " +
-        "plan subscriptionStatus planStartedAt planValidTill createdAt",
+        "plan subscriptionStatus planStartedAt planValidTill razorpayOrderId createdAt",
       )
       .lean();
 
@@ -106,6 +106,7 @@ export const authMiddleware = async (req, res, next) => {
       subscriptionStatus: getEffectiveSubscriptionStatus(user),
       planStartedAt: user.planStartedAt || null,
       planValidTill: user.planValidTill || null,
+      razorpayOrderId: user.razorpayOrderId || null,
       hasActiveSubscription: hasActiveSubscription(user),
       defaultSenderName: user.defaultSenderName || user.companyName,
       defaultSenderEmail: user.defaultSenderEmail || user.email,
@@ -183,7 +184,7 @@ export const requireActiveSubscription = (req, res, next) => {
     return next(
       new ApiError(
         402,
-        "Active ₹499/month subscription required to continue.",
+        "Active ₹499/month (+ 18% GST) subscription required to continue.",
         true,
         "SUBSCRIPTION_REQUIRED",
       ),

@@ -1,27 +1,59 @@
+import mongoose from "mongoose";
 import { env } from "../config/env.js";
 import { Payment, PAYMENT_STATUSES } from "../models/payment.model.js";
+import { PaymentEvent } from "../models/paymentEvent.model.js";
 import { User } from "../models/user.model.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/ApiError.js";
 import { getEffectiveApprovalStatus } from "../utils/approval.util.js";
 import {
   PRO_PLAN_AMOUNT_PAISE,
+  PRO_PLAN_BASE_AMOUNT_PAISE,
   PRO_PLAN_CURRENCY,
+  PRO_PLAN_GST_AMOUNT_PAISE,
+  PRO_PLAN_GST_RATE_PERCENT,
   PRO_PLAN_ID,
   computeNextPlanValidTill,
   formatSubscriptionSummary,
+  getProPlanPricing,
   hasActiveSubscription,
+  resolvePaymentBreakdown,
 } from "../utils/subscription.util.js";
 import {
   activateUserSubscription,
+  addPaymentSecurityFlag,
   createSubscriptionOrder,
+  extractRazorpayPaymentDetails,
+  fetchRazorpayPayment,
+  reconcileOrderWithRazorpay,
   verifyPaymentSignature,
   verifyWebhookSignature,
 } from "../services/razorpay.service.js";
-import { logActivity } from "../services/activityLog.service.js";
+import {
+  hasProcessedWebhookEvent,
+  recordPaymentEvent,
+} from "../services/paymentAudit.service.js";
 
 const getRazorpayKeyId = () =>
   String(process.env.RAZORPAY_KEY_ID || env.razorpayKeyId || "").trim();
+
+const getClientIp = (req) => {
+  const forwarded = req?.headers?.["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.trim()) {
+    return forwarded.split(",")[0].trim();
+  }
+  return String(req?.ip || req?.socket?.remoteAddress || "").trim();
+};
+
+const pickNonNull = (obj = {}) => {
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== null && v !== undefined && v !== "") {
+      out[k] = v;
+    }
+  }
+  return out;
+};
 
 const formatPaymentRecord = (doc) => {
   const isPaidLike = doc.status === "paid" || doc.status === "captured";
@@ -31,6 +63,7 @@ const formatPaymentRecord = (doc) => {
   const derivedValidTill =
     doc.planValidTill
     || (isPaidLike && validPaidAt ? computeNextPlanValidTill(null, validPaidAt) : null);
+  const breakdown = resolvePaymentBreakdown(doc);
 
   return {
     id: String(doc._id),
@@ -38,7 +71,10 @@ const formatPaymentRecord = (doc) => {
     orderId: doc.razorpayOrderId || "",
     paymentId: doc.razorpayPaymentId || null,
     plan: doc.plan || PRO_PLAN_ID,
-    amount: Number(doc.amount ?? PRO_PLAN_AMOUNT_PAISE),
+    amount: breakdown.amount,
+    baseAmount: breakdown.baseAmount,
+    gstRatePercent: breakdown.gstRatePercent,
+    gstAmount: breakdown.gstAmount,
     currency: String(doc.currency || PRO_PLAN_CURRENCY).toUpperCase(),
     status: doc.status || "created",
     method: doc.method || doc.metadata?.method || null,
@@ -69,7 +105,8 @@ export const getPaymentHistory = asyncHandler(async (req, res) => {
 
   const records = await Payment.find(filter)
     .select(
-      "userId organizationId razorpayOrderId razorpayPaymentId plan amount currency " +
+      "userId organizationId razorpayOrderId razorpayPaymentId plan " +
+      "amount baseAmount gstRatePercent gstAmount currency " +
       "status method paidAt planStartedAt planValidTill failureReason metadata createdAt updatedAt",
     )
     .sort({ createdAt: -1 })
@@ -85,6 +122,15 @@ export const getPaymentHistory = asyncHandler(async (req, res) => {
 export const createOrder = asyncHandler(async (req, res) => {
   const approvalStatus = getEffectiveApprovalStatus(req.user);
   if (approvalStatus !== "approved") {
+    await recordPaymentEvent({
+      userId: req.user._id,
+      eventType: "PAYMENT_ORDER_BLOCKED_UNAPPROVED",
+      source: "client",
+      severity: "warning",
+      status: "blocked",
+      message: `Unapproved user ${req.user.email} attempted to create a Razorpay order`,
+      req,
+    });
     throw new ApiError(403, "Your account must be approved before purchasing a subscription.");
   }
 
@@ -94,15 +140,28 @@ export const createOrder = asyncHandler(async (req, res) => {
     email: req.user.email,
   });
 
-  await Payment.create({
+  const pricing = getProPlanPricing();
+  const createdPayment = await Payment.create({
     userId: req.user._id,
     organizationId: req.user.organizationId || null,
     razorpayOrderId: order.id,
     amount: Number(order.amount ?? PRO_PLAN_AMOUNT_PAISE),
+    baseAmount: PRO_PLAN_BASE_AMOUNT_PAISE,
+    gstRatePercent: PRO_PLAN_GST_RATE_PERCENT,
+    gstAmount: PRO_PLAN_GST_AMOUNT_PAISE,
     currency: String(order.currency || PRO_PLAN_CURRENCY).toUpperCase(),
     plan: PRO_PLAN_ID,
     status: "created",
-    metadata: { receipt: order.receipt || null },
+    receipt: order.receipt || null,
+    ip: getClientIp(req),
+    userAgent: String(req.headers?.["user-agent"] || "").trim(),
+    metadata: {
+      receipt: order.receipt || null,
+      baseAmount: PRO_PLAN_BASE_AMOUNT_PAISE,
+      gstRatePercent: PRO_PLAN_GST_RATE_PERCENT,
+      gstAmount: PRO_PLAN_GST_AMOUNT_PAISE,
+      totalAmount: Number(order.amount ?? PRO_PLAN_AMOUNT_PAISE),
+    },
   });
 
   const userUpdate = { razorpayOrderId: order.id };
@@ -112,16 +171,26 @@ export const createOrder = asyncHandler(async (req, res) => {
 
   await User.findByIdAndUpdate(req.user._id, { $set: userUpdate });
 
-  await logActivity({
+  await recordPaymentEvent({
+    payment: createdPayment?._id || null,
     userId: req.user._id,
-    action: "PAYMENT_ORDER_CREATED",
-    category: "payment",
-    status: "success",
-    statusCode: 201,
-    resource: "Payment",
-    resourceId: order.id,
-    description: `Created Razorpay order ${order.id} (₹499/month)`,
-    metadata: { orderId: order.id, amount: order.amount, currency: order.currency, plan: PRO_PLAN_ID },
+    organizationId: req.user.organizationId || null,
+    razorpayOrderId: order.id,
+    eventType: "PAYMENT_ORDER_CREATED",
+    source: "client",
+    severity: "info",
+    status: "created",
+    amount: Number(order.amount ?? PRO_PLAN_AMOUNT_PAISE),
+    currency: String(order.currency || PRO_PLAN_CURRENCY).toUpperCase(),
+    message: `Created Razorpay order ${order.id} (₹${pricing.baseAmountINR} + ${pricing.gstRatePercent}% GST ₹${pricing.gstAmountINR} = ₹${pricing.totalAmountINR}/month)`,
+    payload: {
+      receipt: order.receipt || null,
+      baseAmount: PRO_PLAN_BASE_AMOUNT_PAISE,
+      gstRatePercent: PRO_PLAN_GST_RATE_PERCENT,
+      gstAmount: PRO_PLAN_GST_AMOUNT_PAISE,
+      totalAmount: Number(order.amount ?? PRO_PLAN_AMOUNT_PAISE),
+      plan: PRO_PLAN_ID,
+    },
     req,
   });
 
@@ -129,8 +198,12 @@ export const createOrder = asyncHandler(async (req, res) => {
     success: true,
     orderId: order.id,
     amount: Number(order.amount ?? PRO_PLAN_AMOUNT_PAISE),
+    baseAmount: PRO_PLAN_BASE_AMOUNT_PAISE,
+    gstRatePercent: PRO_PLAN_GST_RATE_PERCENT,
+    gstAmount: PRO_PLAN_GST_AMOUNT_PAISE,
     currency: String(order.currency || PRO_PLAN_CURRENCY).toUpperCase(),
     keyId: getRazorpayKeyId(),
+    pricing,
   });
 });
 
@@ -145,59 +218,222 @@ export const verifyPayment = asyncHandler(async (req, res) => {
 
   const isValid = verifyPaymentSignature({ orderId, paymentId, signature });
   if (!isValid) {
-    await logActivity({
+    await addPaymentSecurityFlag(orderId, "INVALID_SIGNATURE");
+    await recordPaymentEvent({
       userId: req.user._id,
-      action: "PAYMENT_SIGNATURE_FAILED",
-      category: "payment",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: paymentId,
+      eventType: "PAYMENT_SIGNATURE_FAILED",
+      source: "client",
+      severity: "critical",
       status: "blocked",
-      statusCode: 400,
-      resource: "Payment",
-      resourceId: orderId,
-      description: `Invalid Razorpay signature for order ${orderId}`,
-      metadata: { orderId, paymentId },
+      message: `Invalid Razorpay signature submitted by ${req.user.email} for order ${orderId}`,
+      payload: { orderId, paymentId, email: req.user.email },
       req,
+      alertAdmin: true,
     });
     throw new ApiError(400, "Invalid payment signature");
   }
 
   const existingOrder = await Payment.findOne({ razorpayOrderId: orderId }).lean();
   if (!existingOrder) {
+    await recordPaymentEvent({
+      userId: req.user._id,
+      razorpayOrderId: orderId,
+      razorpayPaymentId: paymentId,
+      eventType: "PAYMENT_ORDER_NOT_FOUND",
+      source: "client",
+      severity: "critical",
+      status: "blocked",
+      message: `Verify attempt for unknown order ${orderId} by ${req.user.email}`,
+      payload: { orderId, paymentId, email: req.user.email },
+      req,
+      alertAdmin: true,
+    });
     throw new ApiError(404, "Payment order not found");
   }
   if (String(existingOrder.userId) !== String(req.user._id)) {
+    await addPaymentSecurityFlag(orderId, "OWNERSHIP_HIJACK_ATTEMPT");
+    await recordPaymentEvent({
+      payment: existingOrder._id || null,
+      userId: req.user._id,
+      razorpayOrderId: orderId,
+      razorpayPaymentId: paymentId,
+      eventType: "PAYMENT_HIJACK_ATTEMPT",
+      source: "client",
+      severity: "critical",
+      status: "blocked",
+      message: `User ${req.user.email} attempted to claim order ${orderId} belonging to another user`,
+      payload: { orderId, paymentId, ownerUserId: String(existingOrder.userId), attackerEmail: req.user.email },
+      req,
+      alertAdmin: true,
+    });
     throw new ApiError(403, "Forbidden: payment order does not belong to this user");
   }
 
-  const result = await activateUserSubscription({
-    userId: req.user._id,
-    organizationId: req.user.organizationId || null,
-    orderId,
-    paymentId,
-    method: typeof req.body.method === "string" ? req.body.method.trim().toLowerCase() : null,
-    metadata: { verifiedVia: "client" },
-  });
+  // Server-to-server cross-check against Razorpay API when client is configured
+  let fetchedDetails = {};
+  let paidAmount = null;
+  let paidCurrency = null;
+  try {
+    const rzpPayment = await fetchRazorpayPayment(paymentId);
+    if (rzpPayment) {
+      if (rzpPayment.order_id && String(rzpPayment.order_id) !== orderId) {
+        await addPaymentSecurityFlag(orderId, "ORDER_ID_MISMATCH");
+        await recordPaymentEvent({
+          payment: existingOrder._id || null,
+          userId: req.user._id,
+          razorpayOrderId: orderId,
+          razorpayPaymentId: paymentId,
+          eventType: "PAYMENT_ORDER_MISMATCH",
+          source: "client",
+          severity: "critical",
+          status: "blocked",
+          message: `Payment ${paymentId} belongs to Razorpay order ${rzpPayment.order_id}, not ${orderId}`,
+          payload: { expectedOrderId: orderId, actualOrderId: rzpPayment.order_id, email: req.user.email },
+          req,
+          alertAdmin: true,
+        });
+        throw new ApiError(400, "Payment does not match the specified order.", true, "ORDER_MISMATCH");
+      }
+      paidAmount = rzpPayment.amount;
+      paidCurrency = rzpPayment.currency;
+      fetchedDetails = extractRazorpayPaymentDetails(rzpPayment);
 
-  await logActivity({
-    userId: req.user._id,
-    action: "PAYMENT_VERIFIED",
-    category: "payment",
-    status: "success",
-    statusCode: 200,
-    resource: "Payment",
-    resourceId: orderId,
-    description: result.alreadyProcessed
-      ? `Payment already processed for order ${orderId}`
-      : `Subscription activated via Razorpay payment ${paymentId}`,
-    metadata: {
+      if (rzpPayment.status && rzpPayment.status === "failed") {
+        await recordPaymentEvent({
+          payment: existingOrder._id || null,
+          userId: req.user._id,
+          razorpayOrderId: orderId,
+          razorpayPaymentId: paymentId,
+          eventType: "PAYMENT_VERIFY_REJECTED_FAILED",
+          source: "client",
+          severity: "warning",
+          status: "failed",
+          amount: rzpPayment.amount,
+          currency: rzpPayment.currency,
+          message: `Razorpay reports payment ${paymentId} failed: ${fetchedDetails.errorDescription || "unknown"}`,
+          payload: fetchedDetails,
+          req,
+        });
+        throw new ApiError(400, fetchedDetails.errorDescription || "Payment failed at Razorpay.");
+      }
+      if (rzpPayment.status && rzpPayment.status === "authorized") {
+        await Payment.updateOne(
+          { razorpayOrderId: orderId, status: { $nin: ["paid", "captured"] } },
+          {
+            $set: {
+              status: "authorized",
+              razorpayPaymentId: paymentId,
+              authorizedAt: new Date(),
+              ...pickNonNull(fetchedDetails),
+            },
+          },
+        ).catch(() => null);
+        await recordPaymentEvent({
+          payment: existingOrder._id || null,
+          userId: req.user._id,
+          razorpayOrderId: orderId,
+          razorpayPaymentId: paymentId,
+          eventType: "PAYMENT_AUTHORIZED_PENDING_CAPTURE",
+          source: "client",
+          severity: "warning",
+          status: "authorized",
+          amount: rzpPayment.amount,
+          currency: rzpPayment.currency,
+          message: `Payment ${paymentId} is authorized (amount may be held) and awaiting capture`,
+          payload: fetchedDetails,
+          req,
+          alertAdmin: true,
+        });
+        throw new ApiError(
+          202,
+          "Payment is authorized and awaiting confirmation. Your plan will activate automatically once captured.",
+          true,
+          "PAYMENT_PENDING_CAPTURE",
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    // In tests or brief Razorpay GET hiccups, HMAC signature already passed —
+    // log warning so webhook/reconcile can audit later.
+    await recordPaymentEvent({
+      payment: existingOrder._id || null,
+      userId: req.user._id,
+      razorpayOrderId: orderId,
+      razorpayPaymentId: paymentId,
+      eventType: "PAYMENT_RAZORPAY_FETCH_SKIPPED",
+      source: "client",
+      severity: "warning",
+      status: "info",
+      message: `Could not cross-fetch payment ${paymentId} from Razorpay API: ${err.message}`,
+      req,
+    });
+  }
+
+  let result;
+  try {
+    result = await activateUserSubscription({
+      userId: req.user._id,
+      organizationId: req.user.organizationId || null,
       orderId,
       paymentId,
+      method: typeof req.body.method === "string" ? req.body.method.trim().toLowerCase() : null,
+      paidAmount,
+      paidCurrency,
+      verifiedVia: "client",
+      razorpayDetails: fetchedDetails,
+      metadata: { verifiedVia: "client" },
+    });
+  } catch (err) {
+    if (err?.code === "PAYMENT_AMOUNT_MISMATCH" || err?.code === "PAYMENT_CURRENCY_MISMATCH" || err?.code === "PAYMENT_ID_REUSE") {
+      await recordPaymentEvent({
+        payment: existingOrder._id || null,
+        userId: req.user._id,
+        razorpayOrderId: orderId,
+        razorpayPaymentId: paymentId,
+        eventType: err.code,
+        source: "client",
+        severity: "critical",
+        status: "blocked",
+        amount: typeof paidAmount === "number" ? paidAmount : null,
+        currency: paidCurrency || "INR",
+        message: err.message,
+        payload: { orderId, paymentId, paidAmount, paidCurrency, email: req.user.email },
+        req,
+        alertAdmin: true,
+      });
+    }
+    throw err;
+  }
+
+  await recordPaymentEvent({
+    payment: result.payment?._id || existingOrder._id || null,
+    userId: req.user._id,
+    organizationId: req.user.organizationId || null,
+    razorpayOrderId: orderId,
+    razorpayPaymentId: paymentId,
+    eventType: result.alreadyProcessed ? "PAYMENT_VERIFY_DUPLICATE" : "PAYMENT_VERIFIED",
+    source: "client",
+    severity: "info",
+    status: "paid",
+    amount: result.payment?.amount ?? existingOrder.amount,
+    currency: result.payment?.currency || PRO_PLAN_CURRENCY,
+    message: result.alreadyProcessed
+      ? `Payment already processed for order ${orderId}`
+      : `Subscription activated via Razorpay payment ${paymentId}`,
+    payload: {
       alreadyProcessed: result.alreadyProcessed,
+      method: result.payment?.method || fetchedDetails.method || null,
+      vpa: result.payment?.vpa || fetchedDetails.vpa || null,
       planValidTill: result.user?.planValidTill || null,
     },
     req,
   });
 
   const subscription = formatSubscriptionSummary(result.user);
+  const breakdown = resolvePaymentBreakdown(result.payment || {});
 
   res.status(200).json({
     success: true,
@@ -210,13 +446,78 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     payment: {
       orderId,
       paymentId,
-      amount: result.payment?.amount ?? PRO_PLAN_AMOUNT_PAISE,
+      amount: breakdown.amount,
+      baseAmount: breakdown.baseAmount,
+      gstRatePercent: breakdown.gstRatePercent,
+      gstAmount: breakdown.gstAmount,
       currency: result.payment?.currency || PRO_PLAN_CURRENCY,
       status: result.payment?.status || "paid",
+      method: result.payment?.method || fetchedDetails.method || null,
       paidAt: result.payment?.paidAt || null,
       planStartedAt: result.payment?.planStartedAt || subscription.planStartedAt || null,
       planValidTill: result.payment?.planValidTill || subscription.planValidTill || null,
     },
+  });
+});
+
+export const reconcileOwnOrder = asyncHandler(async (req, res) => {
+  const orderId = String(req.body.orderId || req.body.razorpay_order_id || req.user?.razorpayOrderId || "").trim();
+  if (!orderId) {
+    throw new ApiError(400, "orderId is required");
+  }
+
+  const existingOrder = await Payment.findOne({ razorpayOrderId: orderId }).lean();
+  if (!existingOrder) {
+    throw new ApiError(404, "Payment order not found");
+  }
+  if (String(existingOrder.userId) !== String(req.user._id)) {
+    await addPaymentSecurityFlag(orderId, "OWNERSHIP_HIJACK_ATTEMPT");
+    await recordPaymentEvent({
+      payment: existingOrder._id || null,
+      userId: req.user._id,
+      razorpayOrderId: orderId,
+      eventType: "PAYMENT_RECONCILE_HIJACK_ATTEMPT",
+      source: "client",
+      severity: "critical",
+      status: "blocked",
+      message: `User ${req.user.email} tried to reconcile order ${orderId} belonging to another user`,
+      req,
+      alertAdmin: true,
+    });
+    throw new ApiError(403, "Forbidden: payment order does not belong to this user");
+  }
+
+  const result = await reconcileOrderWithRazorpay(orderId, { verifiedVia: "client_reconcile" });
+
+  await recordPaymentEvent({
+    payment: existingOrder._id || null,
+    userId: req.user._id,
+    organizationId: req.user.organizationId || null,
+    razorpayOrderId: orderId,
+    razorpayPaymentId: result.payment?.razorpayPaymentId || "",
+    eventType: "PAYMENT_RECONCILED",
+    source: "reconcile",
+    severity: result.outcome === "authorized" ? "warning" : "info",
+    status: result.outcome,
+    amount: result.payment?.amount ?? existingOrder.amount,
+    currency: result.payment?.currency || PRO_PLAN_CURRENCY,
+    message: `Self-reconcile for order ${orderId}: outcome=${result.outcome}`,
+    payload: { outcome: result.outcome, alreadyProcessed: result.alreadyProcessed },
+    req,
+  });
+
+  const userDoc = result.user || await User.findById(req.user._id)
+    .select("plan subscriptionStatus planStartedAt planValidTill")
+    .lean();
+  const subscription = formatSubscriptionSummary(userDoc);
+
+  res.status(200).json({
+    success: true,
+    outcome: result.outcome,
+    alreadyProcessed: Boolean(result.alreadyProcessed),
+    ...subscription,
+    subscription,
+    payment: result.payment ? formatPaymentRecord(result.payment) : null,
   });
 });
 
@@ -225,14 +526,14 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
   const rawBody = Buffer.isBuffer(req.body) ? req.body : req.rawBody;
 
   if (!verifyWebhookSignature({ rawBody, signature })) {
-    await logActivity({
-      action: "PAYMENT_WEBHOOK_INVALID_SIGNATURE",
-      category: "payment",
+    await recordPaymentEvent({
+      eventType: "PAYMENT_WEBHOOK_INVALID_SIGNATURE",
+      source: "webhook",
+      severity: "critical",
       status: "blocked",
-      statusCode: 400,
-      resource: "PaymentWebhook",
-      description: "Rejected Razorpay webhook with invalid signature",
+      message: "Rejected Razorpay webhook with invalid signature",
       req,
+      alertAdmin: true,
     });
     throw new ApiError(400, "Invalid webhook signature");
   }
@@ -246,86 +547,280 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
 
   const eventName = String(eventPayload?.event || "").trim();
   const webhookEventId = String(req.headers["x-razorpay-event-id"] || eventPayload?.event_id || "").trim() || null;
-  const paymentEntity = eventPayload?.payload?.payment?.entity || {};
-  const orderId = String(paymentEntity.order_id || "").trim();
-  const paymentId = String(paymentEntity.id || "").trim();
 
-  if (eventName === "payment.captured" && orderId && paymentId) {
-    const notes = paymentEntity.notes || {};
-    const result = await activateUserSubscription({
-      userId: notes.userId || null,
-      organizationId: notes.organizationId || null,
-      orderId,
-      paymentId,
-      webhookEventId,
-      method: paymentEntity.method || null,
-      metadata: {
-        verifiedVia: "webhook",
-        event: eventName,
-        method: paymentEntity.method || null,
-      },
-    });
-
-    await logActivity({
-      userId: result.user?._id || notes.userId || null,
-      organizationId: result.user?.organizationId || notes.organizationId || null,
-      action: "PAYMENT_WEBHOOK_CAPTURED",
-      category: "payment",
-      status: "success",
-      statusCode: 200,
-      resource: "PaymentWebhook",
-      resourceId: orderId,
-      description: result.alreadyProcessed
-        ? `Webhook payment.captured ignored (already paid): ${orderId}`
-        : `Subscription activated via webhook payment.captured: ${paymentId}`,
-      metadata: { orderId, paymentId, webhookEventId, alreadyProcessed: result.alreadyProcessed },
-      req,
-    });
-
+  // Replay protection: ignore already-processed webhook event IDs
+  if (webhookEventId && await hasProcessedWebhookEvent(webhookEventId)) {
     return res.status(200).json({
       success: true,
       received: true,
       handled: true,
-      alreadyProcessed: result.alreadyProcessed,
+      duplicate: true,
     });
   }
 
-  if (eventName === "payment.failed" && orderId) {
-    const failureReason =
-      String(paymentEntity.error_description || paymentEntity.error_reason || paymentEntity.error_code || "").trim()
-      || null;
+  const paymentEntity = eventPayload?.payload?.payment?.entity || {};
+  const orderEntity = eventPayload?.payload?.order?.entity || {};
+  const refundEntity = eventPayload?.payload?.refund?.entity || {};
+  const disputeEntity = eventPayload?.payload?.dispute?.entity || {};
+
+  const orderId = String(paymentEntity.order_id || orderEntity.id || "").trim();
+  const paymentId = String(paymentEntity.id || refundEntity.payment_id || disputeEntity.payment_id || "").trim();
+  const details = extractRazorpayPaymentDetails(paymentEntity);
+  const notes = paymentEntity.notes || orderEntity.notes || {};
+
+  // 1. Captured / Order Paid -> Activate idempotently with amount & currency checks
+  if ((eventName === "payment.captured" || eventName === "order.paid") && orderId && paymentId) {
+    try {
+      const result = await activateUserSubscription({
+        userId: notes.userId || null,
+        organizationId: notes.organizationId || null,
+        orderId,
+        paymentId,
+        webhookEventId,
+        method: details.method,
+        paidAmount: paymentEntity.amount ?? orderEntity.amount_paid ?? null,
+        paidCurrency: paymentEntity.currency || orderEntity.currency || null,
+        verifiedVia: "webhook",
+        razorpayDetails: details,
+        metadata: {
+          verifiedVia: "webhook",
+          event: eventName,
+          method: details.method,
+        },
+      });
+
+      await recordPaymentEvent({
+        payment: result.payment?._id || null,
+        userId: result.user?._id || notes.userId || null,
+        organizationId: result.user?.organizationId || notes.organizationId || null,
+        razorpayOrderId: orderId,
+        razorpayPaymentId: paymentId,
+        webhookEventId,
+        eventType: eventName === "order.paid" ? "PAYMENT_WEBHOOK_ORDER_PAID" : "PAYMENT_WEBHOOK_CAPTURED",
+        source: "webhook",
+        severity: "info",
+        status: "paid",
+        amount: paymentEntity.amount ?? result.payment?.amount ?? null,
+        currency: paymentEntity.currency || PRO_PLAN_CURRENCY,
+        message: result.alreadyProcessed
+          ? `Webhook ${eventName} ignored (already paid): ${orderId}`
+          : `Subscription activated via webhook ${eventName}: ${paymentId}`,
+        payload: { event: eventName, alreadyProcessed: result.alreadyProcessed, ...details },
+        req,
+      });
+
+      return res.status(200).json({
+        success: true,
+        received: true,
+        handled: true,
+        alreadyProcessed: result.alreadyProcessed,
+      });
+    } catch (err) {
+      await recordPaymentEvent({
+        userId: notes.userId || null,
+        organizationId: notes.organizationId || null,
+        razorpayOrderId: orderId,
+        razorpayPaymentId: paymentId,
+        webhookEventId,
+        eventType: err?.code || "PAYMENT_WEBHOOK_CAPTURE_ERROR",
+        source: "webhook",
+        severity: "critical",
+        status: "blocked",
+        amount: typeof paymentEntity.amount === "number" ? paymentEntity.amount : null,
+        currency: paymentEntity.currency || "INR",
+        message: `Webhook ${eventName} failed validation: ${err.message}`,
+        payload: { event: eventName, ...details, error: err.message },
+        req,
+        alertAdmin: true,
+      });
+      throw err;
+    }
+  }
+
+  // 2. Authorized (money held/deducted, awaiting capture!)
+  if (eventName === "payment.authorized" && orderId) {
     await Payment.findOneAndUpdate(
-      { razorpayOrderId: orderId, status: { $ne: "paid" } },
+      { razorpayOrderId: orderId, status: { $nin: ["paid", "captured", "refunded"] } },
       {
         $set: {
-          status: "failed",
+          status: "authorized",
           ...(paymentId ? { razorpayPaymentId: paymentId } : {}),
           ...(webhookEventId ? { webhookEventId } : {}),
-          ...(paymentEntity.method ? { method: String(paymentEntity.method).trim().toLowerCase() } : {}),
-          failureReason,
-          metadata: {
-            event: eventName,
-            errorCode: paymentEntity.error_code || null,
-            errorDescription: paymentEntity.error_description || null,
-          },
+          authorizedAt: new Date(),
+          ...pickNonNull(details),
         },
       },
     );
 
-    await logActivity({
-      action: "PAYMENT_WEBHOOK_FAILED",
-      category: "payment",
-      status: "failure",
-      statusCode: 200,
-      resource: "PaymentWebhook",
-      resourceId: orderId,
-      description: `Razorpay payment.failed recorded for order ${orderId}`,
-      metadata: { orderId, paymentId, webhookEventId, errorDescription: paymentEntity.error_description || null },
+    await recordPaymentEvent({
+      userId: notes.userId || null,
+      organizationId: notes.organizationId || null,
+      razorpayOrderId: orderId,
+      razorpayPaymentId: paymentId,
+      webhookEventId,
+      eventType: "PAYMENT_WEBHOOK_AUTHORIZED",
+      source: "webhook",
+      severity: "warning",
+      status: "authorized",
+      amount: typeof paymentEntity.amount === "number" ? paymentEntity.amount : null,
+      currency: paymentEntity.currency || "INR",
+      message: `Payment ${paymentId} authorized (money deducted/held, awaiting capture) for order ${orderId}`,
+      payload: { event: eventName, ...details },
       req,
     });
 
     return res.status(200).json({ success: true, received: true, handled: true });
   }
 
+  // 3. Failed payment -> save full error forensics (never downgrade paid!)
+  if (eventName === "payment.failed" && orderId) {
+    const failureReason =
+      details.errorDescription || details.errorReason || details.errorCode || null;
+
+    await Payment.findOneAndUpdate(
+      { razorpayOrderId: orderId, status: { $nin: ["paid", "captured", "refunded"] } },
+      {
+        $set: {
+          status: "failed",
+          ...(paymentId ? { razorpayPaymentId: paymentId } : {}),
+          ...(webhookEventId ? { webhookEventId } : {}),
+          failureReason,
+          failedAt: new Date(),
+          ...pickNonNull(details),
+          metadata: {
+            event: eventName,
+            errorCode: details.errorCode,
+            errorDescription: details.errorDescription,
+            errorStep: details.errorStep,
+            errorSource: details.errorSource,
+            errorReason: details.errorReason,
+          },
+        },
+      },
+    );
+
+    await recordPaymentEvent({
+      userId: notes.userId || null,
+      organizationId: notes.organizationId || null,
+      razorpayOrderId: orderId,
+      razorpayPaymentId: paymentId,
+      webhookEventId,
+      eventType: "PAYMENT_WEBHOOK_FAILED",
+      source: "webhook",
+      severity: "warning",
+      status: "failed",
+      amount: typeof paymentEntity.amount === "number" ? paymentEntity.amount : null,
+      currency: paymentEntity.currency || "INR",
+      message: `Razorpay payment.failed for order ${orderId}: ${failureReason || "unknown"}`,
+      payload: { event: eventName, ...details },
+      req,
+    });
+
+    return res.status(200).json({ success: true, received: true, handled: true });
+  }
+
+  // 4. Refunds -> track refund details & alert admin
+  if ((eventName === "refund.created" || eventName === "refund.processed") && paymentId) {
+    const updated = await Payment.findOneAndUpdate(
+      { razorpayPaymentId: paymentId },
+      {
+        $set: {
+          status: "refunded",
+          refundId: refundEntity.id || null,
+          refundAmount: typeof refundEntity.amount === "number" ? refundEntity.amount : null,
+          refundStatus: refundEntity.status || (eventName === "refund.processed" ? "processed" : "created"),
+          refundedAt: new Date(),
+          ...(webhookEventId ? { webhookEventId } : {}),
+        },
+      },
+      { new: true },
+    ).lean();
+
+    await recordPaymentEvent({
+      payment: updated?._id || null,
+      userId: updated?.userId || notes.userId || null,
+      organizationId: updated?.organizationId || notes.organizationId || null,
+      razorpayOrderId: updated?.razorpayOrderId || orderId,
+      razorpayPaymentId: paymentId,
+      webhookEventId,
+      eventType: `PAYMENT_WEBHOOK_${eventName.replace(".", "_").toUpperCase()}`,
+      source: "webhook",
+      severity: "critical",
+      status: "refunded",
+      amount: typeof refundEntity.amount === "number" ? refundEntity.amount : null,
+      currency: refundEntity.currency || "INR",
+      message: `Refund ${refundEntity.id || ""} (${eventName}) for payment ${paymentId}`,
+      payload: { event: eventName, refundId: refundEntity.id, amount: refundEntity.amount, status: refundEntity.status },
+      req,
+      alertAdmin: true,
+    });
+
+    return res.status(200).json({ success: true, received: true, handled: true });
+  }
+
+  // 5. Disputes / chargebacks -> flag payment & alert admin immediately
+  if (eventName.startsWith("payment.dispute.") && paymentId) {
+    const disputeWon = eventName === "payment.dispute.won";
+    const updated = await Payment.findOneAndUpdate(
+      { razorpayPaymentId: paymentId },
+      {
+        $set: {
+          disputed: !disputeWon,
+          disputeId: disputeEntity.id || null,
+          disputeStatus: disputeEntity.status || eventName.split(".").pop(),
+          disputeReason: disputeEntity.reason_code || disputeEntity.reason_description || null,
+          ...(!disputeWon ? { status: "disputed" } : {}),
+        },
+        ...(!disputeWon ? { $addToSet: { securityFlags: "DISPUTE_OPENED" } } : {}),
+      },
+      { new: true },
+    ).lean();
+
+    await recordPaymentEvent({
+      payment: updated?._id || null,
+      userId: updated?.userId || null,
+      organizationId: updated?.organizationId || null,
+      razorpayOrderId: updated?.razorpayOrderId || orderId,
+      razorpayPaymentId: paymentId,
+      webhookEventId,
+      eventType: `PAYMENT_WEBHOOK_${eventName.replace(/\./g, "_").toUpperCase()}`,
+      source: "webhook",
+      severity: "critical",
+      status: disputeWon ? "paid" : "disputed",
+      amount: typeof disputeEntity.amount === "number" ? disputeEntity.amount : null,
+      currency: disputeEntity.currency || "INR",
+      message: `Razorpay dispute event ${eventName} for payment ${paymentId}`,
+      payload: { event: eventName, disputeId: disputeEntity.id, reason: disputeEntity.reason_code || null, status: disputeEntity.status },
+      req,
+      alertAdmin: true,
+    });
+
+    return res.status(200).json({ success: true, received: true, handled: true });
+  }
+
+  // Record any unhandled event for audit visibility
+  await recordPaymentEvent({
+    userId: notes.userId || null,
+    razorpayOrderId: orderId,
+    razorpayPaymentId: paymentId,
+    webhookEventId,
+    eventType: "PAYMENT_WEBHOOK_UNHANDLED",
+    source: "webhook",
+    severity: "info",
+    status: eventName || "unknown",
+    message: `Received unhandled Razorpay webhook event: ${eventName || "unknown"}`,
+    payload: { event: eventName },
+    req,
+  });
+
   return res.status(200).json({ success: true, received: true, handled: false });
 });
+
+// Helper re-exported for admin payment investigation endpoints
+export const listPaymentEventsForOrder = async (orderId) => {
+  const canQuery =
+    mongoose.connection.readyState === 1
+    || PaymentEvent.find !== mongoose.Model.find;
+  if (!canQuery) return [];
+  return PaymentEvent.find({ razorpayOrderId: orderId }).sort({ createdAt: -1 }).lean();
+};

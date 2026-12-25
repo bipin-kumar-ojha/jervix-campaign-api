@@ -1,6 +1,15 @@
 import mongoose from "mongoose";
 
-export const PAYMENT_STATUSES = ["created", "pending", "paid", "captured", "failed", "refunded"];
+export const PAYMENT_STATUSES = [
+  "created",
+  "pending",
+  "authorized",
+  "paid",
+  "captured",
+  "failed",
+  "refunded",
+  "disputed",
+];
 
 const paymentSchema = new mongoose.Schema(
   {
@@ -36,7 +45,22 @@ const paymentSchema = new mongoose.Schema(
     amount: {
       type: Number,
       required: true,
+      default: 58882,
+    },
+
+    baseAmount: {
+      type: Number,
       default: 49900,
+    },
+
+    gstRatePercent: {
+      type: Number,
+      default: 18,
+    },
+
+    gstAmount: {
+      type: Number,
+      default: 8982,
     },
 
     currency: {
@@ -91,6 +115,157 @@ const paymentSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: null,
+    },
+
+    // Full Razorpay payment forensics & settlement metadata
+    receipt: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    razorpayEmail: {
+      type: String,
+      lowercase: true,
+      trim: true,
+      default: null,
+    },
+    razorpayContact: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    bank: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    wallet: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    vpa: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    cardLast4: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    cardNetwork: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    cardType: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    fee: {
+      type: Number,
+      default: null,
+    },
+    tax: {
+      type: Number,
+      default: null,
+    },
+    errorCode: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    errorStep: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    errorSource: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    errorReason: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    verifiedVia: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    authorizedAt: {
+      type: Date,
+      default: null,
+    },
+    failedAt: {
+      type: Date,
+      default: null,
+    },
+    lastReconciledAt: {
+      type: Date,
+      default: null,
+    },
+    // Refund tracking
+    refundId: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    refundAmount: {
+      type: Number,
+      default: null,
+    },
+    refundStatus: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    refundedAt: {
+      type: Date,
+      default: null,
+    },
+    // Dispute / chargeback tracking
+    disputed: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    disputeId: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    disputeStatus: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    disputeReason: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    // Security & anomaly flags (amount mismatch, hijack, replay, etc.)
+    securityFlags: {
+      type: [String],
+      default: [],
+      index: true,
+    },
+
+    // Request forensics
+    ip: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    userAgent: {
+      type: String,
+      trim: true,
+      default: "",
     },
 
     metadata: {

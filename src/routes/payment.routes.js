@@ -1,12 +1,17 @@
 import express from "express";
 import { body, query } from "express-validator";
 import { authMiddleware } from "../middlewares/auth.middleware.js";
+import {
+  createOrderRateLimiter,
+  verifyPaymentRateLimiter,
+} from "../middlewares/paymentRateLimit.middleware.js";
 import { validateRequest } from "../middlewares/validateRequest.js";
 import { PAYMENT_STATUSES } from "../models/payment.model.js";
 import {
   createOrder,
   getPaymentHistory,
   handleRazorpayWebhook,
+  reconcileOwnOrder,
   verifyPayment,
 } from "../controllers/payment.controller.js";
 
@@ -61,7 +66,8 @@ const verifyPaymentValidation = [
 router.post("/webhook", handleRazorpayWebhook);
 
 router.get("/history", authMiddleware, historyQueryValidation, validateRequest, getPaymentHistory);
-router.post("/create-order", authMiddleware, createOrder);
-router.post("/verify", authMiddleware, verifyPaymentValidation, validateRequest, verifyPayment);
+router.post("/create-order", authMiddleware, createOrderRateLimiter, createOrder);
+router.post("/verify", authMiddleware, verifyPaymentRateLimiter, verifyPaymentValidation, validateRequest, verifyPayment);
+router.post("/reconcile", authMiddleware, verifyPaymentRateLimiter, reconcileOwnOrder);
 
 export default router;

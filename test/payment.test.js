@@ -22,6 +22,7 @@ const { default: app } = await import("../src/app.js");
 const { env } = await import("../src/config/env.js");
 const { User, SUBSCRIPTION_STATUSES, PLAN_TIERS } = await import("../src/models/user.model.js");
 const { Payment, PAYMENT_STATUSES } = await import("../src/models/payment.model.js");
+const { PaymentEvent } = await import("../src/models/paymentEvent.model.js");
 const { AuditLog } = await import("../src/models/auditLog.model.js");
 const { setRazorpayClientForTesting } = await import("../src/services/razorpay.service.js");
 const {
@@ -121,7 +122,16 @@ const makeQueryChain = (doc) => ({
 test("User billing fields and Payment model schemas have expected collections, enums, defaults, and sparse unique index", () => {
   assert.deepEqual(SUBSCRIPTION_STATUSES, ["none", "pending", "active", "expired", "cancelled"]);
   assert.deepEqual(PLAN_TIERS, ["none", "pro_499"]);
-  assert.deepEqual(PAYMENT_STATUSES, ["created", "pending", "paid", "captured", "failed", "refunded"]);
+  assert.deepEqual(PAYMENT_STATUSES, [
+    "created",
+    "pending",
+    "authorized",
+    "paid",
+    "captured",
+    "failed",
+    "refunded",
+    "disputed",
+  ]);
   assert.equal(Payment.collection.name, "campaign_payments");
 
   const u = new User({ name: "A", email: "a@b.com", password: "Password123!", companyName: "Co" });
@@ -131,7 +141,10 @@ test("User billing fields and Payment model schemas have expected collections, e
   assert.equal(u.planValidTill, null);
 
   const p = new Payment({ userId: u._id, razorpayOrderId: "order_123" });
-  assert.equal(p.amount, 49900);
+  assert.equal(p.amount, 58882);
+  assert.equal(p.baseAmount, 49900);
+  assert.equal(p.gstRatePercent, 18);
+  assert.equal(p.gstAmount, 8982);
   assert.equal(p.currency, "INR");
   assert.equal(p.status, "created");
   assert.equal(p.razorpayPaymentId, undefined);
@@ -159,7 +172,7 @@ test("hasActiveSubscription and computeNextPlanValidTill handle active, expired,
   assert.equal(extendedNext.toISOString(), "2027-02-09T10:00:00.000Z");
 });
 
-test("POST /api/v1/payments/create-order creates ₹499 Razorpay order and sets subscriptionStatus pending", async () => {
+test("POST /api/v1/payments/create-order creates ₹499 + 18% GST (₹588.82) Razorpay order and sets subscriptionStatus pending", async () => {
   const origUserFindOne = User.findOne;
   const origUserUpdate = User.findByIdAndUpdate;
   const origPaymentCreate = Payment.create;
@@ -172,7 +185,7 @@ test("POST /api/v1/payments/create-order creates ₹499 Razorpay order and sets 
     orders: {
       create: async (args) => {
         createdOrderArgs = args;
-        return { id: "order_test_001", amount: 49900, currency: "INR", receipt: args.receipt };
+        return { id: "order_test_001", amount: 58882, currency: "INR", receipt: args.receipt };
       },
     },
   });
@@ -199,13 +212,23 @@ test("POST /api/v1/payments/create-order creates ₹499 Razorpay order and sets 
     assert.equal(res.status, 201);
     assert.equal(res.json.success, true);
     assert.equal(res.json.orderId, "order_test_001");
-    assert.equal(res.json.amount, 49900);
+    assert.equal(res.json.amount, 58882);
+    assert.equal(res.json.baseAmount, 49900);
+    assert.equal(res.json.gstRatePercent, 18);
+    assert.equal(res.json.gstAmount, 8982);
     assert.equal(res.json.currency, "INR");
     assert.equal(res.json.keyId, "rzp_test_key123");
+    assert.equal(res.json.pricing.baseAmountINR, 499);
+    assert.equal(res.json.pricing.gstAmountINR, 89.82);
+    assert.equal(res.json.pricing.totalAmountINR, 588.82);
 
-    assert.equal(createdOrderArgs.amount, 49900);
+    assert.equal(createdOrderArgs.amount, 58882);
     assert.equal(createdOrderArgs.currency, "INR");
     assert.equal(createdPayment.status, "created");
+    assert.equal(createdPayment.amount, 58882);
+    assert.equal(createdPayment.baseAmount, 49900);
+    assert.equal(createdPayment.gstRatePercent, 18);
+    assert.equal(createdPayment.gstAmount, 8982);
     assert.equal(createdPayment.razorpayOrderId, "order_test_001");
     assert.equal(updatedUserPayload.update.$set.razorpayOrderId, "order_test_001");
     assert.equal(updatedUserPayload.update.$set.subscriptionStatus, "pending");
@@ -607,6 +630,10 @@ test("GET /api/v1/payments/history enforces auth, user isolation, sorting, statu
       ["order_paid_1", "order_failed_1", "order_created_1"],
     );
     assert.equal(allRes.json.payments[0].paymentId, "pay_paid_1");
+    assert.equal(allRes.json.payments[0].amount, 49900);
+    assert.equal(allRes.json.payments[0].baseAmount, 49900);
+    assert.equal(allRes.json.payments[0].gstRatePercent, 0);
+    assert.equal(allRes.json.payments[0].gstAmount, 0);
     assert.equal(allRes.json.payments[0].method, "upi");
     assert.equal(allRes.json.payments[0].planStartedAt, "2026-12-25T18:10:42.000Z");
     assert.equal(allRes.json.payments[0].planValidTill, "2027-01-24T18:10:42.000Z");
@@ -666,5 +693,296 @@ test("GET /api/v1/payments/history enforces auth, user isolation, sorting, statu
   } finally {
     User.findOne = origUserFindOne;
     Payment.find = origPaymentFind;
+  }
+});
+
+test("Payment security: rejects amount mismatch, hijack attempt, paymentId reuse, and PaymentEvent mutation", async () => {
+  const origUserFindOne = User.findOne;
+  const origPaymentFindOne = Payment.findOne;
+  const origPaymentUpdateOne = Payment.updateOne;
+  const origUserUpdate = User.findByIdAndUpdate;
+  const origEventCreate = PaymentEvent.create;
+
+  const events = [];
+  PaymentEvent.create = async (doc) => {
+    events.push(doc);
+    return doc;
+  };
+  Payment.updateOne = async () => ({ acknowledged: true });
+  let activations = 0;
+  User.findByIdAndUpdate = async () => {
+    activations += 1;
+    return approvedUnpaidUser;
+  };
+
+  // Immutable audit model must reject updateOne/deleteOne
+  await assert.rejects(
+    () => PaymentEvent.updateOne({ _id: "665200000000000000000001" }, { $set: { message: "tamper" } }),
+    /immutable/i,
+  );
+  await assert.rejects(
+    () => PaymentEvent.deleteOne({ _id: "665200000000000000000001" }),
+    /immutable/i,
+  );
+
+  const ownerOrder = {
+    _id: "665200000000000000007201",
+    userId: approvedUnpaidUser._id,
+    organizationId: approvedUnpaidUser.organizationId,
+    razorpayOrderId: "order_sec_001",
+    amount: 58882,
+    currency: "INR",
+    status: "created",
+  };
+
+  try {
+    // 1. Ownership hijack attempt by another user
+    const attacker = { ...approvedUnpaidUser, _id: "665200000000000000009999", email: "evil@attacker.com" };
+    User.findOne = () => makeQueryChain(attacker);
+    Payment.findOne = () => makeQueryChain(ownerOrder);
+
+    const hijackSig = crypto
+      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .update("order_sec_001|pay_sec_001")
+      .digest("hex");
+
+    const hijackRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/payments/verify",
+      headers: { Authorization: `Bearer ${signAccessToken(attacker._id)}` },
+      body: {
+        razorpay_order_id: "order_sec_001",
+        razorpay_payment_id: "pay_sec_001",
+        razorpay_signature: hijackSig,
+      },
+    });
+    assert.equal(hijackRes.status, 403);
+    assert.equal(activations, 0);
+    assert.ok(events.some((e) => e.eventType === "PAYMENT_HIJACK_ATTEMPT" && e.severity === "critical"));
+
+    // 2. Amount mismatch detected from Razorpay server-to-server fetch
+    User.findOne = () => makeQueryChain(approvedUnpaidUser);
+    Payment.findOne = (q) => makeQueryChain(q.razorpayPaymentId ? null : ownerOrder);
+    setRazorpayClientForTesting({
+      payments: {
+        fetch: async () => ({
+          id: "pay_sec_001",
+          order_id: "order_sec_001",
+          amount: 100, // tampered! Expected 58882
+          currency: "INR",
+          status: "captured",
+        }),
+      },
+    });
+    const mismatchRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/payments/verify",
+      headers: { Authorization: `Bearer ${signAccessToken(approvedUnpaidUser._id)}` },
+      body: {
+        razorpay_order_id: "order_sec_001",
+        razorpay_payment_id: "pay_sec_001",
+        razorpay_signature: hijackSig,
+      },
+    });
+    assert.equal(mismatchRes.status, 400);
+    assert.equal(mismatchRes.json.code, "PAYMENT_AMOUNT_MISMATCH");
+    assert.equal(activations, 0);
+
+    // 3. Payment ID reuse across different order
+    Payment.findOne = (q) => {
+      if (q.razorpayPaymentId) return makeQueryChain({ razorpayOrderId: "order_other_999" });
+      return makeQueryChain(ownerOrder);
+    };
+    setRazorpayClientForTesting({
+      payments: {
+        fetch: async () => ({
+          id: "pay_reused_001",
+          order_id: "order_sec_001",
+          amount: 58882,
+          currency: "INR",
+          status: "captured",
+        }),
+      },
+    });
+    const reuseSig = crypto
+      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .update("order_sec_001|pay_reused_001")
+      .digest("hex");
+    const reuseRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/payments/verify",
+      headers: { Authorization: `Bearer ${signAccessToken(approvedUnpaidUser._id)}` },
+      body: {
+        razorpay_order_id: "order_sec_001",
+        razorpay_payment_id: "pay_reused_001",
+        razorpay_signature: reuseSig,
+      },
+    });
+    assert.equal(reuseRes.status, 409);
+    assert.equal(reuseRes.json.code, "PAYMENT_ID_REUSE");
+    assert.equal(activations, 0);
+  } finally {
+    setRazorpayClientForTesting(null);
+    User.findOne = origUserFindOne;
+    Payment.findOne = origPaymentFindOne;
+    Payment.updateOne = origPaymentUpdateOne;
+    User.findByIdAndUpdate = origUserUpdate;
+    PaymentEvent.create = origEventCreate;
+  }
+});
+
+test("Reconcile recovers deducted captured payment and superadmin payment ledger returns full details", async () => {
+  const origUserFindOne = User.findOne;
+  const origUserFind = User.find;
+  const origUserFindById = User.findById;
+  const origUserUpdate = User.findByIdAndUpdate;
+  const origPaymentFindOne = Payment.findOne;
+  const origPaymentFind = Payment.find;
+  const origPaymentCount = Payment.countDocuments;
+  const origPaymentUpdate = Payment.findOneAndUpdate;
+  const origPaymentUpdateOne = Payment.updateOne;
+  const origEventFind = PaymentEvent.find;
+
+  const stuckOrder = {
+    _id: "665200000000000000007301",
+    userId: approvedUnpaidUser._id,
+    organizationId: approvedUnpaidUser.organizationId,
+    razorpayOrderId: "order_stuck_001",
+    amount: 58882,
+    baseAmount: 49900,
+    gstRatePercent: 18,
+    gstAmount: 8982,
+    currency: "INR",
+    status: "created",
+    securityFlags: [],
+    metadata: {},
+  };
+  let userStore = { ...approvedUnpaidUser };
+
+  Payment.findOne = (q) => makeQueryChain(q.razorpayPaymentId ? null : stuckOrder);
+  Payment.findOneAndUpdate = (f, u) => {
+    Object.assign(stuckOrder, u.$set);
+    return makeQueryChain(stuckOrder);
+  };
+  Payment.updateOne = async () => ({ acknowledged: true });
+  User.findById = () => makeQueryChain(userStore);
+  User.findByIdAndUpdate = (id, u) => {
+    userStore = { ...userStore, ...u.$set };
+    return makeQueryChain(userStore);
+  };
+  setRazorpayClientForTesting({
+    orders: {
+      fetchPayments: async () => ({
+        items: [
+          {
+            id: "pay_stuck_captured",
+            order_id: "order_stuck_001",
+            amount: 58882,
+            currency: "INR",
+            status: "captured",
+            method: "upi",
+            vpa: "buyer@okaxis",
+            fee: 1388,
+            tax: 212,
+          },
+        ],
+      }),
+    },
+  });
+
+  try {
+    // 1. User self-reconciles stuck order and gets activated
+    User.findOne = () => makeQueryChain(userStore);
+    const recRes = await invokeApp({
+      method: "POST",
+      url: "/api/v1/payments/reconcile",
+      headers: { Authorization: `Bearer ${signAccessToken(userStore._id)}` },
+      body: { orderId: "order_stuck_001" },
+    });
+    assert.equal(recRes.status, 200);
+    assert.equal(recRes.json.outcome, "captured");
+    assert.equal(recRes.json.hasActiveSubscription, true);
+    assert.equal(stuckOrder.status, "paid");
+    assert.equal(stuckOrder.vpa, "buyer@okaxis");
+    assert.equal(stuckOrder.fee, 1388);
+
+    // 2. Regular user blocked from superadmin ledger (403)
+    const forbidden = await invokeApp({
+      method: "GET",
+      url: "/api/v1/admin/payments",
+      headers: { Authorization: `Bearer ${signAccessToken(userStore._id)}` },
+    });
+    assert.equal(forbidden.status, 403);
+
+    // 3. Superadmin gets full ledger + GST summary + customer + event trail
+    const superAdmin = {
+      ...approvedUnpaidUser,
+      _id: "665200000000000000009599",
+      email: "info@jervix.com",
+      role: "admin",
+      isSuperAdmin: true,
+    };
+    User.findOne = () => makeQueryChain(superAdmin);
+    User.find = () => ({
+      select() { return this; },
+      lean: async () => [userStore],
+    });
+    Payment.find = () => ({
+      select() { return this; },
+      sort() { return this; },
+      skip() { return this; },
+      limit() { return this; },
+      lean: async () => [stuckOrder],
+    });
+    Payment.countDocuments = async () => 1;
+    PaymentEvent.find = () => ({
+      sort() { return this; },
+      lean: async () => [
+        {
+          _id: "665200000000000000006001",
+          eventType: "PAYMENT_RECONCILED",
+          source: "reconcile",
+          severity: "info",
+          status: "captured",
+          message: "Self-reconcile captured",
+          createdAt: new Date(),
+        },
+      ],
+    });
+
+    const superToken = signAccessToken(superAdmin._id);
+    const ledgerRes = await invokeApp({
+      method: "GET",
+      url: "/api/v1/admin/payments",
+      headers: { Authorization: `Bearer ${superToken}` },
+    });
+    assert.equal(ledgerRes.status, 200);
+    assert.equal(ledgerRes.json.summary.paidCount, 1);
+    assert.equal(ledgerRes.json.summary.revenueINR, 588.82);
+    assert.equal(ledgerRes.json.summary.baseRevenueINR, 499);
+    assert.equal(ledgerRes.json.summary.gstCollectedINR, 89.82);
+    assert.equal(ledgerRes.json.payments[0].vpa, "buyer@okaxis");
+    assert.equal(ledgerRes.json.payments[0].user.email, "buyer@acme.com");
+
+    const evRes = await invokeApp({
+      method: "GET",
+      url: "/api/v1/admin/payments/order_stuck_001/events",
+      headers: { Authorization: `Bearer ${superToken}` },
+    });
+    assert.equal(evRes.status, 200);
+    assert.equal(evRes.json.events.length, 1);
+    assert.equal(evRes.json.events[0].eventType, "PAYMENT_RECONCILED");
+  } finally {
+    setRazorpayClientForTesting(null);
+    User.findOne = origUserFindOne;
+    User.find = origUserFind;
+    User.findById = origUserFindById;
+    User.findByIdAndUpdate = origUserUpdate;
+    Payment.findOne = origPaymentFindOne;
+    Payment.find = origPaymentFind;
+    Payment.countDocuments = origPaymentCount;
+    Payment.findOneAndUpdate = origPaymentUpdate;
+    Payment.updateOne = origPaymentUpdateOne;
+    PaymentEvent.find = origEventFind;
   }
 });
