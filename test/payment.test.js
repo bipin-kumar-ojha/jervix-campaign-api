@@ -121,7 +121,7 @@ const makeQueryChain = (doc) => ({
 test("User billing fields and Payment model schemas have expected collections, enums, defaults, and sparse unique index", () => {
   assert.deepEqual(SUBSCRIPTION_STATUSES, ["none", "pending", "active", "expired", "cancelled"]);
   assert.deepEqual(PLAN_TIERS, ["none", "pro_499"]);
-  assert.deepEqual(PAYMENT_STATUSES, ["created", "paid", "failed", "refunded"]);
+  assert.deepEqual(PAYMENT_STATUSES, ["created", "pending", "paid", "captured", "failed", "refunded"]);
   assert.equal(Payment.collection.name, "campaign_payments");
 
   const u = new User({ name: "A", email: "a@b.com", password: "Password123!", companyName: "Co" });
@@ -483,5 +483,182 @@ test("requireActiveSubscription blocks campaign send/test with 402 SUBSCRIPTION_
     assert.equal(superTestInvalid.status, 400);
   } finally {
     User.findOne = origUserFindOne;
+  }
+});
+
+test("GET /api/v1/payments/history enforces auth, user isolation, sorting, status filter, and hides secrets", async () => {
+  const unauth = await invokeApp({ method: "GET", url: "/api/v1/payments/history" });
+  assert.equal(unauth.status, 401);
+
+  const origUserFindOne = User.findOne;
+  const origPaymentFind = Payment.find;
+
+  const userA = { ...approvedUnpaidUser, _id: "665200000000000000009510", email: "usera@acme.com" };
+  const otherUserId = "665200000000000000009520";
+
+  const allRecords = [
+    {
+      _id: "665200000000000000007103",
+      userId: userA._id,
+      razorpayOrderId: "order_paid_1",
+      razorpayPaymentId: "pay_paid_1",
+      plan: "pro_499",
+      amount: 49900,
+      currency: "INR",
+      status: "paid",
+      method: "upi",
+      createdAt: "2026-12-25T18:10:00.000Z",
+      paidAt: "2026-12-25T18:10:42.000Z",
+      planStartedAt: "2026-12-25T18:10:42.000Z",
+      planValidTill: "2027-01-24T18:10:42.000Z",
+      failureReason: null,
+      razorpay_signature: "should-never-leak",
+    },
+    {
+      _id: "665200000000000000007102",
+      userId: userA._id,
+      razorpayOrderId: "order_failed_1",
+      razorpayPaymentId: "pay_failed_1",
+      plan: "pro_499",
+      amount: 49900,
+      currency: "INR",
+      status: "failed",
+      method: "card",
+      createdAt: "2026-12-24T12:00:00.000Z",
+      paidAt: null,
+      planStartedAt: null,
+      planValidTill: null,
+      failureReason: "Insufficient funds",
+    },
+    {
+      _id: "665200000000000000007101",
+      userId: userA._id,
+      razorpayOrderId: "order_created_1",
+      plan: "pro_499",
+      amount: 49900,
+      currency: "INR",
+      status: "created",
+      method: null,
+      createdAt: "2026-12-23T09:00:00.000Z",
+      paidAt: null,
+      planStartedAt: null,
+      planValidTill: null,
+      failureReason: null,
+    },
+    {
+      _id: "665200000000000000007999",
+      userId: otherUserId,
+      razorpayOrderId: "order_other_user",
+      razorpayPaymentId: "pay_other_user",
+      plan: "pro_499",
+      amount: 49900,
+      currency: "INR",
+      status: "paid",
+      method: "netbanking",
+      createdAt: "2026-12-25T19:00:00.000Z",
+    },
+  ];
+
+  let capturedFilter = null;
+  let capturedSort = null;
+  let capturedLimit = null;
+
+  Payment.find = (filter = {}) => {
+    capturedFilter = filter;
+    return {
+      select() { return this; },
+      sort(s) { capturedSort = s; return this; },
+      limit(n) { capturedLimit = n; return this; },
+      lean: async () =>
+        allRecords
+          .filter((rec) => {
+            if (filter.userId && String(rec.userId) !== String(filter.userId)) return false;
+            if (filter.status && rec.status !== filter.status) return false;
+            return true;
+          })
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
+    };
+  };
+
+  try {
+    User.findOne = () => makeQueryChain(userA);
+    const tokenA = signAccessToken(userA._id);
+
+    // 1. Authenticated user sees only their own records newest-first (even if passing ?scope=all)
+    const allRes = await invokeApp({
+      method: "GET",
+      url: "/api/v1/payments/history?scope=all",
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(allRes.status, 200);
+    assert.equal(allRes.json.success, true);
+    assert.equal(String(capturedFilter.userId), userA._id);
+    assert.deepEqual(capturedSort, { createdAt: -1 });
+    assert.equal(capturedLimit, 100);
+    assert.equal(allRes.json.payments.length, 3);
+    assert.deepEqual(
+      allRes.json.payments.map((p) => p.orderId),
+      ["order_paid_1", "order_failed_1", "order_created_1"],
+    );
+    assert.equal(allRes.json.payments[0].paymentId, "pay_paid_1");
+    assert.equal(allRes.json.payments[0].method, "upi");
+    assert.equal(allRes.json.payments[0].planStartedAt, "2026-12-25T18:10:42.000Z");
+    assert.equal(allRes.json.payments[0].planValidTill, "2027-01-24T18:10:42.000Z");
+    assert.equal(allRes.json.payments[1].failureReason, "Insufficient funds");
+    assert.equal("razorpay_signature" in allRes.json.payments[0], false);
+
+    // 2. Optional status filter works cleanly
+    const failedRes = await invokeApp({
+      method: "GET",
+      url: "/api/v1/payments/history?status=failed&limit=25",
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(failedRes.status, 200);
+    assert.equal(capturedFilter.status, "failed");
+    assert.equal(capturedLimit, 25);
+    assert.equal(failedRes.json.payments.length, 1);
+    assert.equal(failedRes.json.payments[0].orderId, "order_failed_1");
+
+    // 3. Invalid status returns 400
+    const badStatus = await invokeApp({
+      method: "GET",
+      url: "/api/v1/payments/history?status=unknown",
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(badStatus.status, 400);
+
+    // 4. User with zero orders gets 200 with payments: []
+    const emptyUser = { ...approvedUnpaidUser, _id: "665200000000000000009590", email: "zero@acme.com" };
+    User.findOne = () => makeQueryChain(emptyUser);
+    const emptyToken = signAccessToken(emptyUser._id);
+    const emptyRes = await invokeApp({
+      method: "GET",
+      url: "/api/v1/payments/history",
+      headers: { Authorization: `Bearer ${emptyToken}` },
+    });
+    assert.equal(emptyRes.status, 200);
+    assert.deepEqual(emptyRes.json, { success: true, payments: [] });
+
+    // 5. Superadmin with ?scope=all sees all users' payments
+    const superAdmin = {
+      ...approvedUnpaidUser,
+      _id: "665200000000000000009599",
+      email: "info@jervix.com",
+      role: "admin",
+      isSuperAdmin: true,
+    };
+    User.findOne = () => makeQueryChain(superAdmin);
+    const superToken = signAccessToken(superAdmin._id);
+    const superRes = await invokeApp({
+      method: "GET",
+      url: "/api/v1/payments/history?scope=all",
+      headers: { Authorization: `Bearer ${superToken}` },
+    });
+    assert.equal(superRes.status, 200);
+    assert.equal(superRes.json.payments.length, 4);
+    assert.equal(capturedFilter.userId, undefined);
+  } finally {
+    User.findOne = origUserFindOne;
+    Payment.find = origPaymentFind;
   }
 });

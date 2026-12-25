@@ -100,6 +100,7 @@ All auth endpoints support both `Authorization: Bearer <token>` and HTTP-only co
 Stored in its own `client_follow_ups` collection (separate from `campaignleads`).
 
 ### Billing & Razorpay Subscriptions (`/api/v1/payments` and `/api/payments`)
+- `GET /history?status=&limit=&scope=` — **Auth required**. Returns the authenticated user's payment transactions newest-first (`{ success: true, payments: [...] }`, empty array when none; optional `status` filter, `limit` default `100` max `200`; superadmin `info@jervix.com` may pass `?scope=all`).
 - `POST /create-order` — **Auth required** (approved users only). Creates a ₹499 (`49900` paise, `INR`) Razorpay order, stores a `Payment` record (`campaign_payments`) with `status: "created"`, sets `user.razorpayOrderId` & `subscriptionStatus: "pending"` (if not already active), returns `{ success, orderId, amount, currency, keyId }`.
 - `POST /verify` — **Auth required**. Verifies HMAC-SHA256 `razorpay_order_id + "|" + razorpay_payment_id` signature, marks `Payment` as `"paid"`, and atomically activates `User` (`plan: "pro_499"`, `subscriptionStatus: "active"`, `planStartedAt`, `planValidTill: +30 days`, `razorpayPaymentId`).
 - `POST /webhook` — **Public (raw body)**. Verifies `x-razorpay-signature` using `RAZORPAY_WEBHOOK_SECRET`, handles `payment.captured` idempotently and `payment.failed` without downgrading already-paid orders.

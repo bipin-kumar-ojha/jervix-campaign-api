@@ -1,5 +1,5 @@
 import { env } from "../config/env.js";
-import { Payment } from "../models/payment.model.js";
+import { Payment, PAYMENT_STATUSES } from "../models/payment.model.js";
 import { User } from "../models/user.model.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/ApiError.js";
@@ -21,6 +21,55 @@ import { logActivity } from "../services/activityLog.service.js";
 
 const getRazorpayKeyId = () =>
   String(process.env.RAZORPAY_KEY_ID || env.razorpayKeyId || "").trim();
+
+const formatPaymentRecord = (doc) => ({
+  id: String(doc._id),
+  _id: doc._id,
+  orderId: doc.razorpayOrderId || "",
+  paymentId: doc.razorpayPaymentId || null,
+  plan: doc.plan || PRO_PLAN_ID,
+  amount: Number(doc.amount ?? PRO_PLAN_AMOUNT_PAISE),
+  currency: String(doc.currency || PRO_PLAN_CURRENCY).toUpperCase(),
+  status: doc.status || "created",
+  method: doc.method || doc.metadata?.method || null,
+  createdAt: doc.createdAt || null,
+  paidAt: doc.paidAt || null,
+  planStartedAt: doc.planStartedAt || null,
+  planValidTill: doc.planValidTill || null,
+  failureReason: doc.failureReason || doc.metadata?.errorDescription || null,
+});
+
+export const getPaymentHistory = asyncHandler(async (req, res) => {
+  const rawLimit = Number.parseInt(String(req.query.limit || "100"), 10);
+  const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(rawLimit, 200) : 100;
+
+  const email = String(req.user?.email || "").trim().toLowerCase();
+  const isSuperAdmin = req.user?.isSuperAdmin === true && email === env.superAdminEmail;
+  const scopeAll = isSuperAdmin && String(req.query.scope || "").trim().toLowerCase() === "all";
+
+  const filter = scopeAll ? {} : { userId: req.user._id };
+
+  const rawStatus = typeof req.query.status === "string"
+    ? req.query.status.trim().toLowerCase()
+    : "";
+  if (rawStatus && rawStatus !== "all" && PAYMENT_STATUSES.includes(rawStatus)) {
+    filter.status = rawStatus;
+  }
+
+  const records = await Payment.find(filter)
+    .select(
+      "userId organizationId razorpayOrderId razorpayPaymentId plan amount currency " +
+      "status method paidAt planStartedAt planValidTill failureReason metadata createdAt updatedAt",
+    )
+    .sort({ createdAt: -1 })
+    .limit(limit)
+    .lean();
+
+  res.status(200).json({
+    success: true,
+    payments: records.map(formatPaymentRecord),
+  });
+});
 
 export const createOrder = asyncHandler(async (req, res) => {
   const approvalStatus = getEffectiveApprovalStatus(req.user);
@@ -113,6 +162,7 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     organizationId: req.user.organizationId || null,
     orderId,
     paymentId,
+    method: typeof req.body.method === "string" ? req.body.method.trim().toLowerCase() : null,
     metadata: { verifiedVia: "client" },
   });
 
@@ -192,6 +242,7 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
       orderId,
       paymentId,
       webhookEventId,
+      method: paymentEntity.method || null,
       metadata: {
         verifiedVia: "webhook",
         event: eventName,
@@ -224,6 +275,9 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
   }
 
   if (eventName === "payment.failed" && orderId) {
+    const failureReason =
+      String(paymentEntity.error_description || paymentEntity.error_reason || paymentEntity.error_code || "").trim()
+      || null;
     await Payment.findOneAndUpdate(
       { razorpayOrderId: orderId, status: { $ne: "paid" } },
       {
@@ -231,6 +285,8 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
           status: "failed",
           ...(paymentId ? { razorpayPaymentId: paymentId } : {}),
           ...(webhookEventId ? { webhookEventId } : {}),
+          ...(paymentEntity.method ? { method: String(paymentEntity.method).trim().toLowerCase() } : {}),
+          failureReason,
           metadata: {
             event: eventName,
             errorCode: paymentEntity.error_code || null,

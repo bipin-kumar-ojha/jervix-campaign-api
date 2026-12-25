@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 
-export const PAYMENT_STATUSES = ["created", "paid", "failed", "refunded"];
+export const PAYMENT_STATUSES = ["created", "pending", "paid", "captured", "failed", "refunded"];
 
 const paymentSchema = new mongoose.Schema(
   {
@@ -68,6 +68,28 @@ const paymentSchema = new mongoose.Schema(
 
     paidAt: {
       type: Date,
+      default: null,
+    },
+
+    method: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    planStartedAt: {
+      type: Date,
+      default: null,
+    },
+
+    planValidTill: {
+      type: Date,
+      default: null,
+    },
+
+    failureReason: {
+      type: String,
+      trim: true,
       default: null,
     },
 

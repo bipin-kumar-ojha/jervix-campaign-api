@@ -92,6 +92,7 @@ export const activateUserSubscription = async ({
   orderId,
   paymentId,
   webhookEventId = null,
+  method = null,
   metadata = {},
 }) => {
   const now = new Date();
@@ -118,6 +119,20 @@ export const activateUserSubscription = async ({
     };
   }
 
+  const currentUser = await User.findById(resolvedUserId)
+    .select("planStartedAt planValidTill subscriptionStatus")
+    .lean();
+
+  if (!currentUser) {
+    throw new ApiError(404, "User not found for payment");
+  }
+
+  const nextValidTill = computeNextPlanValidTill(currentUser.planValidTill, now);
+  const nextStartedAt =
+    currentUser.subscriptionStatus === "active" && currentUser.planStartedAt
+      ? currentUser.planStartedAt
+      : now;
+
   let updatedPayment = null;
   if (existingPayment) {
     updatedPayment = await Payment.findOneAndUpdate(
@@ -127,6 +142,9 @@ export const activateUserSubscription = async ({
           status: "paid",
           razorpayPaymentId: paymentId,
           paidAt: now,
+          planStartedAt: nextStartedAt,
+          planValidTill: nextValidTill,
+          ...(method ? { method: String(method).trim().toLowerCase() } : {}),
           ...(webhookEventId ? { webhookEventId } : {}),
           ...(Object.keys(metadata).length > 0
             ? { metadata: { ...(existingPayment.metadata || {}), ...metadata } }
@@ -160,24 +178,13 @@ export const activateUserSubscription = async ({
       plan: PRO_PLAN_ID,
       status: "paid",
       webhookEventId,
+      method: method ? String(method).trim().toLowerCase() : null,
       paidAt: now,
+      planStartedAt: nextStartedAt,
+      planValidTill: nextValidTill,
       metadata,
     });
   }
-
-  const currentUser = await User.findById(resolvedUserId)
-    .select("planStartedAt planValidTill subscriptionStatus")
-    .lean();
-
-  if (!currentUser) {
-    throw new ApiError(404, "User not found for payment");
-  }
-
-  const nextValidTill = computeNextPlanValidTill(currentUser.planValidTill, now);
-  const nextStartedAt =
-    currentUser.subscriptionStatus === "active" && currentUser.planStartedAt
-      ? currentUser.planStartedAt
-      : now;
 
   // None of these billing fields are in PROTECTED_SUPERADMIN_FIELDS
   const updatedUser = await User.findByIdAndUpdate(
