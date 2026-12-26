@@ -292,6 +292,104 @@ const paymentSchema = new mongoose.Schema(
       default: null,
     },
 
+    // Immutable GST Invoice & Billing Snapshot (frozen at order creation / first invoice generation)
+    invoiceNumber: {
+      type: String,
+      trim: true,
+      default: null,
+      index: true,
+    },
+    supplierGstin: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    supplierStateCode: {
+      type: String,
+      trim: true,
+      default: "07",
+    },
+    supplierAddress: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    sacCode: {
+      type: String,
+      trim: true,
+      default: "998314",
+    },
+    buyerName: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    buyerCompany: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    buyerEmail: {
+      type: String,
+      lowercase: true,
+      trim: true,
+      default: "",
+    },
+    customerGstin: {
+      type: String,
+      uppercase: true,
+      trim: true,
+      default: "",
+    },
+    billingAddress: {
+      type: {
+        line1: { type: String, trim: true, default: "" },
+        city: { type: String, trim: true, default: "" },
+        state: { type: String, trim: true, default: "" },
+        stateCode: { type: String, trim: true, default: "" },
+        pincode: { type: String, trim: true, default: "" },
+      },
+      default: null,
+    },
+    billingSnapshotAt: {
+      type: Date,
+      default: null,
+    },
+    taxType: {
+      type: String,
+      enum: ["CGST_SGST", "IGST", "NONE", "UNSPECIFIED"],
+      default: "UNSPECIFIED",
+    },
+    placeOfSupply: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    cgstRatePercent: {
+      type: Number,
+      default: 0,
+    },
+    cgstAmount: {
+      type: Number,
+      default: 0,
+    },
+    sgstRatePercent: {
+      type: Number,
+      default: 0,
+    },
+    sgstAmount: {
+      type: Number,
+      default: 0,
+    },
+    igstRatePercent: {
+      type: Number,
+      default: 0,
+    },
+    igstAmount: {
+      type: Number,
+      default: 0,
+    },
+
     metadata: {
       type: Object,
       default: {},

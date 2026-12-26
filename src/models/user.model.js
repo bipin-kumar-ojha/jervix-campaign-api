@@ -1,6 +1,11 @@
 import mongoose from "mongoose";
 import bcrypt from "bcrypt";
 import { ApiError } from "../utils/ApiError.js";
+import {
+  GSTIN_REGEX,
+  PINCODE_REGEX,
+  isValidStateCode,
+} from "../utils/billing.util.js";
 
 const SALT_ROUNDS = 12;
 
@@ -106,6 +111,50 @@ const sessionSchema = new mongoose.Schema(
 
 
 
+
+const billingAddressSchema = new mongoose.Schema(
+  {
+    line1: {
+      type: String,
+      trim: true,
+      maxlength: 250,
+      default: "",
+    },
+    city: {
+      type: String,
+      trim: true,
+      maxlength: 100,
+      default: "",
+    },
+    state: {
+      type: String,
+      trim: true,
+      maxlength: 100,
+      default: "",
+    },
+    stateCode: {
+      type: String,
+      trim: true,
+      maxlength: 2,
+      default: "",
+      validate: {
+        validator: (v) => !v || isValidStateCode(v),
+        message: "Invalid GST state code (e.g., 07 for Delhi, 10 for Bihar).",
+      },
+    },
+    pincode: {
+      type: String,
+      trim: true,
+      maxlength: 6,
+      default: "",
+      validate: {
+        validator: (v) => !v || PINCODE_REGEX.test(v),
+        message: "Pincode must be a valid 6-digit Indian pincode.",
+      },
+    },
+  },
+  { _id: false },
+);
 
 const userSchema = new mongoose.Schema(
   {
@@ -225,6 +274,29 @@ const userSchema = new mongoose.Schema(
     razorpayPaymentId: {
       type: String,
       default: null,
+    },
+
+    billingAddress: {
+      type: billingAddressSchema,
+      default: () => ({
+        line1: "",
+        city: "",
+        state: "",
+        stateCode: "",
+        pincode: "",
+      }),
+    },
+
+    customerGstin: {
+      type: String,
+      uppercase: true,
+      trim: true,
+      maxlength: 15,
+      default: "",
+      validate: {
+        validator: (v) => !v || GSTIN_REGEX.test(v),
+        message: "customerGstin must be a valid 15-character GSTIN.",
+      },
     },
     isActive: {
       type: Boolean,

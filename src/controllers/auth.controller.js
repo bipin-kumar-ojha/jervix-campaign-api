@@ -14,6 +14,12 @@ import {
   getEffectiveApprovalStatus,
 } from "../utils/approval.util.js";
 import { formatSubscriptionSummary } from "../utils/subscription.util.js";
+import {
+  hasCompleteBillingProfile,
+  normalizeBillingAddress,
+  normalizeGstin,
+  validateBillingProfile,
+} from "../utils/billing.util.js";
 import { newRegistrationAdminTemplate } from "../utils/approvalEmail.template.js";
 
 const hashToken = (token) =>
@@ -33,6 +39,9 @@ const formatPublicUser = (user) => ({
   ...formatSubscriptionSummary(user),
   defaultSenderName: user.defaultSenderName || user.companyName || user.name,
   defaultSenderEmail: user.defaultSenderEmail || user.email,
+  billingAddress: normalizeBillingAddress(user.billingAddress),
+  customerGstin: normalizeGstin(user.customerGstin),
+  billingProfileComplete: hasCompleteBillingProfile(user),
   createdAt: user.createdAt,
 });
 
@@ -221,7 +230,7 @@ export const login = asyncHandler(async (req, res) => {
     isDeleted: false,
   }).select(
     "+password name email companyName role organizationId isSuperAdmin approvalStatus approvedAt approvedBy " +
-    "plan subscriptionStatus planStartedAt planValidTill " +
+    "plan subscriptionStatus planStartedAt planValidTill billingAddress customerGstin " +
     "defaultSenderName defaultSenderEmail tokenVersion loginAttempts lockUntil createdAt",
   );
 
@@ -382,7 +391,7 @@ export const me = asyncHandler(async (req, res) => {
   })
     .select(
       "name email companyName role organizationId isSuperAdmin approvalStatus approvedAt " +
-      "plan subscriptionStatus planStartedAt planValidTill " +
+      "plan subscriptionStatus planStartedAt planValidTill billingAddress customerGstin " +
       "defaultSenderName defaultSenderEmail createdAt",
     )
     .lean();
@@ -457,6 +466,44 @@ export const updateProfile = asyncHandler(async (req, res) => {
   if (req.body.defaultSenderEmail !== undefined) {
     updates.defaultSenderEmail = String(req.body.defaultSenderEmail || "").trim().toLowerCase();
   }
+  if (req.body.billingAddress !== undefined || req.body.customerGstin !== undefined) {
+    const mergedAddress = req.body.billingAddress !== undefined
+      ? { ...normalizeBillingAddress(req.user.billingAddress), ...req.body.billingAddress }
+      : normalizeBillingAddress(req.user.billingAddress);
+    const mergedGstin = req.body.customerGstin !== undefined
+      ? req.body.customerGstin
+      : req.user.customerGstin;
+
+    if (req.body.billingAddress !== undefined) {
+      const check = validateBillingProfile({
+        billingAddress: mergedAddress,
+        customerGstin: mergedGstin,
+      });
+      if (!check.complete) {
+        throw new ApiError(
+          400,
+          check.errors.join(" "),
+          true,
+          "INVALID_BILLING_PROFILE",
+        );
+      }
+      updates.billingAddress = check.billingAddress;
+      if (req.body.customerGstin !== undefined) {
+        updates.customerGstin = check.customerGstin;
+      }
+    } else if (req.body.customerGstin !== undefined) {
+      const normalizedGstin = normalizeGstin(mergedGstin);
+      const gstCheck = validateBillingProfile({
+        billingAddress: mergedAddress,
+        customerGstin: normalizedGstin,
+      });
+      const gstErrors = gstCheck.errors.filter((e) => e.toLowerCase().includes("gstin"));
+      if (gstErrors.length > 0) {
+        throw new ApiError(400, gstErrors.join(" "), true, "INVALID_GSTIN");
+      }
+      updates.customerGstin = normalizedGstin;
+    }
+  }
 
   if (Object.keys(updates).length === 0) {
     throw new ApiError(400, "At least one profile field is required");
@@ -469,7 +516,7 @@ export const updateProfile = asyncHandler(async (req, res) => {
   )
     .select(
       "name email companyName role organizationId isSuperAdmin approvalStatus approvedAt " +
-      "plan subscriptionStatus planStartedAt planValidTill " +
+      "plan subscriptionStatus planStartedAt planValidTill billingAddress customerGstin " +
       "defaultSenderName defaultSenderEmail createdAt",
     )
     .lean();

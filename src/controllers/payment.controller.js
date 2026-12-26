@@ -29,6 +29,19 @@ import {
   hasProcessedWebhookEvent,
   recordPaymentEvent,
 } from "../services/paymentAudit.service.js";
+import {
+  buildBillingSnapshot,
+  calculateGstBreakdown,
+  generateInvoiceNumber,
+  hasCompleteBillingProfile,
+  normalizeBillingAddress,
+  normalizeGstin,
+  validateBillingProfile,
+} from "../utils/billing.util.js";
+import {
+  buildInvoiceDataFromPayment,
+  generateGstInvoicePdfBuffer,
+} from "../services/invoicePdf.service.js";
 
 const getRazorpayKeyId = () =>
   String(process.env.RAZORPAY_KEY_ID || env.razorpayKeyId || "").trim();
@@ -60,17 +73,56 @@ const formatPaymentRecord = (doc) => {
     doc.planValidTill
     || (isPaidLike && validPaidAt ? computeNextPlanValidTill(null, validPaidAt) : null);
   const breakdown = resolvePaymentBreakdown(doc);
+  const tax = calculateGstBreakdown({
+    baseAmountPaise: breakdown.baseAmount,
+    gstRatePercent: breakdown.gstRatePercent,
+    billingStateCode: doc.billingAddress?.stateCode || "",
+    billingState: doc.billingAddress?.state || "",
+  });
+
+  const taxType = doc.taxType && doc.taxType !== "UNSPECIFIED" ? doc.taxType : tax.taxType;
+  const useStoredSplit =
+    doc.taxType
+    && doc.taxType !== "UNSPECIFIED"
+    && (Number(doc.cgstAmount || 0) + Number(doc.sgstAmount || 0) + Number(doc.igstAmount || 0) === breakdown.gstAmount);
 
   return {
     id: String(doc._id),
     _id: doc._id,
     orderId: doc.razorpayOrderId || "",
     paymentId: doc.razorpayPaymentId || null,
+    invoiceNumber:
+      doc.invoiceNumber
+      || (isPaidLike
+        ? generateInvoiceNumber({
+            orderId: doc.razorpayOrderId,
+            paidAt: doc.paidAt,
+            createdAt: doc.createdAt,
+          })
+        : null),
     plan: doc.plan || PRO_PLAN_ID,
     amount: breakdown.amount,
     baseAmount: breakdown.baseAmount,
     gstRatePercent: breakdown.gstRatePercent,
     gstAmount: breakdown.gstAmount,
+    taxType,
+    placeOfSupply: doc.placeOfSupply || tax.placeOfSupply || null,
+    cgstRatePercent: useStoredSplit ? Number(doc.cgstRatePercent || 0) : tax.cgstRatePercent,
+    cgstAmount: useStoredSplit ? Number(doc.cgstAmount || 0) : tax.cgstAmount,
+    sgstRatePercent: useStoredSplit ? Number(doc.sgstRatePercent || 0) : tax.sgstRatePercent,
+    sgstAmount: useStoredSplit ? Number(doc.sgstAmount || 0) : tax.sgstAmount,
+    igstRatePercent: useStoredSplit ? Number(doc.igstRatePercent || 0) : tax.igstRatePercent,
+    igstAmount: useStoredSplit ? Number(doc.igstAmount || 0) : tax.igstAmount,
+    sacCode: doc.sacCode || "998314",
+    supplierGstin: doc.supplierGstin || null,
+    supplierStateCode: doc.supplierStateCode || "07",
+    supplierAddress: doc.supplierAddress || null,
+    buyerName: doc.buyerName || null,
+    buyerCompany: doc.buyerCompany || null,
+    buyerEmail: doc.buyerEmail || null,
+    customerGstin: doc.customerGstin || null,
+    billingAddress: doc.billingAddress ? normalizeBillingAddress(doc.billingAddress) : null,
+    billingSnapshotAt: doc.billingSnapshotAt || null,
     currency: String(doc.currency || PRO_PLAN_CURRENCY).toUpperCase(),
     status: doc.status || "created",
     method: doc.method || doc.metadata?.method || null,
@@ -88,8 +140,11 @@ const formatPaymentRecord = (doc) => {
 
 export const getPricing = asyncHandler(async (req, res) => {
   const pricing = getProPlanPricing();
+  const stateCode = typeof req.query?.stateCode === "string"
+    ? req.query.stateCode.trim()
+    : "";
 
-  res.status(200).json({
+  const payload = {
     success: true,
     plan: pricing.plan,
     currency: pricing.currency,
@@ -106,7 +161,17 @@ export const getPricing = asyncHandler(async (req, res) => {
       totalAmount: pricing.totalAmount,
       totalAmountINR: pricing.totalAmountINR,
     },
-  });
+  };
+
+  if (stateCode) {
+    payload.tax = calculateGstBreakdown({
+      baseAmountPaise: pricing.baseAmount,
+      gstRatePercent: pricing.gstRatePercent,
+      billingStateCode: stateCode,
+    });
+  }
+
+  res.status(200).json(payload);
 });
 
 export const getPaymentHistory = asyncHandler(async (req, res) => {
@@ -130,6 +195,9 @@ export const getPaymentHistory = asyncHandler(async (req, res) => {
     .select(
       "userId organizationId razorpayOrderId razorpayPaymentId plan " +
       "amount baseAmount gstRatePercent gstAmount currency " +
+      "taxType placeOfSupply cgstRatePercent cgstAmount sgstRatePercent sgstAmount igstRatePercent igstAmount " +
+      "invoiceNumber sacCode supplierGstin supplierStateCode supplierAddress " +
+      "buyerName buyerCompany buyerEmail customerGstin billingAddress billingSnapshotAt " +
       "status method paidAt planStartedAt planValidTill failureReason " +
       "invoiceDownloaded invoiceDownloadedAt invoiceDownloadCount invoiceLastFormat " +
       "metadata createdAt updatedAt",
@@ -159,6 +227,41 @@ export const createOrder = asyncHandler(async (req, res) => {
     throw new ApiError(403, "Your account must be approved before purchasing a subscription.");
   }
 
+  const hasBodyBillingAddress = req.body?.billingAddress !== undefined;
+  const hasBodyGstin = req.body?.customerGstin !== undefined;
+
+  let effectiveAddress = normalizeBillingAddress(req.user.billingAddress);
+  let effectiveGstin = normalizeGstin(req.user.customerGstin);
+
+  if (hasBodyBillingAddress || hasBodyGstin) {
+    if (hasBodyBillingAddress) {
+      effectiveAddress = normalizeBillingAddress(req.body.billingAddress);
+    }
+    if (hasBodyGstin) {
+      effectiveGstin = normalizeGstin(req.body.customerGstin);
+    }
+    const check = validateBillingProfile({
+      billingAddress: effectiveAddress,
+      customerGstin: effectiveGstin,
+    });
+    if (hasBodyBillingAddress && !check.complete) {
+      throw new ApiError(400, check.errors.join(" "), true, "INVALID_BILLING_PROFILE");
+    }
+    if (!hasBodyBillingAddress && hasBodyGstin) {
+      const gstErrors = check.errors.filter((e) => e.toLowerCase().includes("gstin"));
+      if (gstErrors.length > 0) {
+        throw new ApiError(400, gstErrors.join(" "), true, "INVALID_GSTIN");
+      }
+    }
+    effectiveAddress = check.billingAddress;
+    effectiveGstin = check.customerGstin;
+  }
+
+  const profileCheck = validateBillingProfile({
+    billingAddress: effectiveAddress,
+    customerGstin: effectiveGstin,
+  });
+
   const order = await createSubscriptionOrder({
     userId: req.user._id,
     organizationId: req.user.organizationId || null,
@@ -167,14 +270,50 @@ export const createOrder = asyncHandler(async (req, res) => {
 
   const pricing = getProPlanPricing();
   const orderAmount = Number(order.amount ?? pricing.totalAmount);
+  const tax = calculateGstBreakdown({
+    baseAmountPaise: pricing.baseAmount,
+    gstRatePercent: pricing.gstRatePercent,
+    billingStateCode: effectiveAddress.stateCode,
+    billingState: effectiveAddress.state,
+  });
+  const billingSnapshot = buildBillingSnapshot({
+    user: req.user,
+    billingAddress: effectiveAddress,
+    customerGstin: effectiveGstin,
+  });
+  const invoiceNumber = generateInvoiceNumber({
+    orderId: order.id,
+    createdAt: new Date(),
+  });
+  const now = new Date();
+
   const createdPayment = await Payment.create({
     userId: req.user._id,
     organizationId: req.user.organizationId || null,
     razorpayOrderId: order.id,
+    invoiceNumber,
     amount: orderAmount,
     baseAmount: pricing.baseAmount,
     gstRatePercent: pricing.gstRatePercent,
     gstAmount: pricing.gstAmount,
+    taxType: tax.taxType,
+    placeOfSupply: tax.placeOfSupply,
+    cgstRatePercent: tax.cgstRatePercent,
+    cgstAmount: tax.cgstAmount,
+    sgstRatePercent: tax.sgstRatePercent,
+    sgstAmount: tax.sgstAmount,
+    igstRatePercent: tax.igstRatePercent,
+    igstAmount: tax.igstAmount,
+    supplierGstin: billingSnapshot.supplierGstin,
+    supplierStateCode: billingSnapshot.supplierStateCode,
+    supplierAddress: billingSnapshot.supplierAddress,
+    sacCode: billingSnapshot.sacCode,
+    buyerName: billingSnapshot.buyerName,
+    buyerCompany: billingSnapshot.buyerCompany,
+    buyerEmail: billingSnapshot.buyerEmail,
+    customerGstin: billingSnapshot.customerGstin,
+    billingAddress: profileCheck.complete ? billingSnapshot.billingAddress : effectiveAddress,
+    billingSnapshotAt: profileCheck.complete ? now : null,
     currency: String(order.currency || PRO_PLAN_CURRENCY).toUpperCase(),
     plan: PRO_PLAN_ID,
     status: "created",
@@ -187,6 +326,11 @@ export const createOrder = asyncHandler(async (req, res) => {
       gstRatePercent: pricing.gstRatePercent,
       gstAmount: pricing.gstAmount,
       totalAmount: orderAmount,
+      taxType: tax.taxType,
+      placeOfSupply: tax.placeOfSupply,
+      cgstAmount: tax.cgstAmount,
+      sgstAmount: tax.sgstAmount,
+      igstAmount: tax.igstAmount,
     },
   });
 
@@ -215,6 +359,11 @@ export const createOrder = asyncHandler(async (req, res) => {
       gstRatePercent: pricing.gstRatePercent,
       gstAmount: pricing.gstAmount,
       totalAmount: orderAmount,
+      taxType: tax.taxType,
+      placeOfSupply: tax.placeOfSupply,
+      cgstAmount: tax.cgstAmount,
+      sgstAmount: tax.sgstAmount,
+      igstAmount: tax.igstAmount,
       plan: PRO_PLAN_ID,
     },
     req,
@@ -223,13 +372,23 @@ export const createOrder = asyncHandler(async (req, res) => {
   res.status(201).json({
     success: true,
     orderId: order.id,
+    invoiceNumber,
     amount: orderAmount,
     baseAmount: pricing.baseAmount,
     gstRatePercent: pricing.gstRatePercent,
     gstAmount: pricing.gstAmount,
+    taxType: tax.taxType,
+    placeOfSupply: tax.placeOfSupply,
+    cgstRatePercent: tax.cgstRatePercent,
+    cgstAmount: tax.cgstAmount,
+    sgstRatePercent: tax.sgstRatePercent,
+    sgstAmount: tax.sgstAmount,
+    igstRatePercent: tax.igstRatePercent,
+    igstAmount: tax.igstAmount,
     currency: String(order.currency || PRO_PLAN_CURRENCY).toUpperCase(),
     keyId: getRazorpayKeyId(),
     pricing,
+    billingProfileComplete: profileCheck.complete,
   });
 });
 
@@ -840,6 +999,194 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
   });
 
   return res.status(200).json({ success: true, received: true, handled: false });
+});
+
+const resolveAndFreezePaymentInvoice = async (existingPayment, reqUser) => {
+  const email = String(reqUser?.email || "").trim().toLowerCase();
+  const isSuperAdmin = reqUser?.isSuperAdmin === true && email === env.superAdminEmail;
+  const isOwner = String(existingPayment.userId) === String(reqUser._id);
+
+  if (!isOwner && !isSuperAdmin) {
+    throw new ApiError(403, "Forbidden: invoice does not belong to this user");
+  }
+
+  const isPaidLike = existingPayment.status === "paid" || existingPayment.status === "captured";
+  if (!isPaidLike) {
+    throw new ApiError(
+      400,
+      "GST tax invoice is available only for paid or captured orders.",
+      true,
+      "PAYMENT_NOT_PAID",
+    );
+  }
+
+  const hasFrozenSnapshot = hasCompleteBillingProfile({
+    billingAddress: existingPayment.billingAddress,
+    customerGstin: existingPayment.customerGstin,
+  });
+
+  if (hasFrozenSnapshot) {
+    return {
+      isOwner,
+      isSuperAdmin,
+      payment: existingPayment,
+      invoice: buildInvoiceDataFromPayment(existingPayment, null),
+    };
+  }
+
+  const ownerDoc = isOwner
+    ? reqUser
+    : await User.findById(existingPayment.userId)
+      .select("name email companyName billingAddress customerGstin")
+      .lean();
+
+  const check = validateBillingProfile({
+    billingAddress: ownerDoc?.billingAddress,
+    customerGstin: ownerDoc?.customerGstin,
+  });
+
+  if (!check.complete) {
+    const err = new ApiError(
+      400,
+      "Please complete your billing address (line1, city, state, stateCode, pincode) before generating your GST invoice.",
+      true,
+      "BILLING_PROFILE_INCOMPLETE",
+    );
+    err.details = { missingFields: check.missingFields, errors: check.errors };
+    throw err;
+  }
+
+  const baseBreakdown = resolvePaymentBreakdown(existingPayment);
+  const tax = calculateGstBreakdown({
+    baseAmountPaise: baseBreakdown.baseAmount,
+    gstRatePercent: baseBreakdown.gstRatePercent,
+    billingStateCode: check.billingAddress.stateCode,
+    billingState: check.billingAddress.state,
+  });
+  const snapshot = buildBillingSnapshot({
+    user: ownerDoc,
+    billingAddress: check.billingAddress,
+    customerGstin: check.customerGstin,
+  });
+  const now = new Date();
+  const invoiceNumber =
+    existingPayment.invoiceNumber
+    || generateInvoiceNumber({
+      orderId: existingPayment.razorpayOrderId,
+      paidAt: existingPayment.paidAt,
+      createdAt: existingPayment.createdAt,
+    });
+
+  const freezeFields = {
+    invoiceNumber,
+    ...snapshot,
+    billingSnapshotAt: now,
+    taxType: tax.taxType,
+    placeOfSupply: tax.placeOfSupply,
+    cgstRatePercent: tax.cgstRatePercent,
+    cgstAmount: tax.cgstAmount,
+    sgstRatePercent: tax.sgstRatePercent,
+    sgstAmount: tax.sgstAmount,
+    igstRatePercent: tax.igstRatePercent,
+    igstAmount: tax.igstAmount,
+  };
+
+  const frozen = await Payment.findOneAndUpdate(
+    { razorpayOrderId: existingPayment.razorpayOrderId },
+    { $set: freezeFields },
+    { new: true },
+  ).lean();
+
+  const mergedPayment = frozen || { ...existingPayment, ...freezeFields };
+
+  return {
+    isOwner,
+    isSuperAdmin,
+    payment: mergedPayment,
+    invoice: buildInvoiceDataFromPayment(mergedPayment, ownerDoc),
+  };
+};
+
+export const getInvoiceJson = asyncHandler(async (req, res) => {
+  const orderId = String(req.params.orderId || "").trim();
+  if (!orderId) {
+    throw new ApiError(400, "orderId is required");
+  }
+
+  const existing = await Payment.findOne({ razorpayOrderId: orderId }).lean();
+  if (!existing) {
+    throw new ApiError(404, "Payment order not found");
+  }
+
+  const { invoice } = await resolveAndFreezePaymentInvoice(existing, req.user);
+
+  res.status(200).json({
+    success: true,
+    invoice,
+  });
+});
+
+export const downloadInvoicePdf = asyncHandler(async (req, res) => {
+  const orderId = String(req.params.orderId || "").trim();
+  if (!orderId) {
+    throw new ApiError(400, "orderId is required");
+  }
+
+  const existing = await Payment.findOne({ razorpayOrderId: orderId }).lean();
+  if (!existing) {
+    throw new ApiError(404, "Payment order not found");
+  }
+
+  const { isOwner, isSuperAdmin, payment, invoice } = await resolveAndFreezePaymentInvoice(
+    existing,
+    req.user,
+  );
+  const pdfBuffer = generateGstInvoicePdfBuffer(invoice);
+
+  const email = String(req.user?.email || "").trim().toLowerCase();
+  const now = new Date();
+  await Payment.findOneAndUpdate(
+    { razorpayOrderId: orderId },
+    {
+      $set: {
+        invoiceDownloaded: true,
+        invoiceDownloadedAt: now,
+        invoiceLastFormat: "pdf",
+        invoiceLastDownloadedBy: email || null,
+      },
+      $inc: { invoiceDownloadCount: 1 },
+    },
+    { new: true },
+  ).lean();
+
+  await recordPaymentEvent({
+    payment: payment._id || null,
+    userId: payment.userId,
+    organizationId: payment.organizationId || null,
+    razorpayOrderId: orderId,
+    razorpayPaymentId: payment.razorpayPaymentId || "",
+    eventType: "INVOICE_DOWNLOADED",
+    source: isSuperAdmin && !isOwner ? "admin" : "client",
+    severity: "info",
+    status: payment.status || "paid",
+    amount: payment.amount ?? null,
+    currency: payment.currency || PRO_PLAN_CURRENCY,
+    message: `GST PDF invoice ${invoice.invoiceNumber} downloaded for order ${orderId} by ${email || req.user._id}`,
+    payload: {
+      format: "pdf",
+      invoiceNumber: invoice.invoiceNumber,
+      taxType: invoice.tax.taxType,
+      placeOfSupply: invoice.tax.placeOfSupply,
+      downloadedBy: email,
+    },
+    req,
+  });
+
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="${invoice.invoiceNumber}.pdf"`);
+  res.setHeader("Content-Length", String(pdfBuffer.length));
+  res.setHeader("Cache-Control", "no-store");
+  res.status(200).send(pdfBuffer);
 });
 
 export const recordInvoiceDownloaded = asyncHandler(async (req, res) => {

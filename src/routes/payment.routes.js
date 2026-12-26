@@ -9,6 +9,8 @@ import { validateRequest } from "../middlewares/validateRequest.js";
 import { PAYMENT_STATUSES } from "../models/payment.model.js";
 import {
   createOrder,
+  downloadInvoicePdf,
+  getInvoiceJson,
   getPaymentHistory,
   getPricing,
   handleRazorpayWebhook,
@@ -74,6 +76,8 @@ router.get("/history", authMiddleware, historyQueryValidation, validateRequest, 
 router.post("/create-order", authMiddleware, createOrderRateLimiter, createOrder);
 router.post("/verify", authMiddleware, verifyPaymentRateLimiter, verifyPaymentValidation, validateRequest, verifyPayment);
 router.post("/reconcile", authMiddleware, verifyPaymentRateLimiter, reconcileOwnOrder);
+router.get("/:orderId/invoice.pdf", authMiddleware, downloadInvoicePdf);
+router.get("/:orderId/invoice", authMiddleware, getInvoiceJson);
 router.post("/:orderId/invoice-downloaded", authMiddleware, recordInvoiceDownloaded);
 
 export default router;

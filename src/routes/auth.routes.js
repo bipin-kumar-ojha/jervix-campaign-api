@@ -106,6 +106,14 @@ router.put(
       .trim()
       .isEmail()
       .withMessage("Valid defaultSenderEmail is required"),
+    body("billingAddress")
+      .optional()
+      .isObject()
+      .withMessage("billingAddress must be an object"),
+    body("customerGstin")
+      .optional({ values: "null" })
+      .isString()
+      .withMessage("customerGstin must be a string"),
   ],
   validateRequest,
   updateProfile,

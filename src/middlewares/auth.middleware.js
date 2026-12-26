@@ -10,6 +10,11 @@ import {
   getEffectiveSubscriptionStatus,
   hasActiveSubscription,
 } from "../utils/subscription.util.js";
+import {
+  hasCompleteBillingProfile,
+  normalizeBillingAddress,
+  normalizeGstin,
+} from "../utils/billing.util.js";
 import { logActivity } from "../services/activityLog.service.js";
 
 export const parseCookies = (cookieHeader = "") => {
@@ -71,7 +76,8 @@ export const authMiddleware = async (req, res, next) => {
       .select(
         "name email companyName role organizationId isSuperAdmin approvalStatus " +
         "approvedAt defaultSenderName defaultSenderEmail tokenVersion " +
-        "plan subscriptionStatus planStartedAt planValidTill razorpayOrderId createdAt",
+        "plan subscriptionStatus planStartedAt planValidTill razorpayOrderId " +
+        "billingAddress customerGstin createdAt",
       )
       .lean();
 
@@ -110,6 +116,9 @@ export const authMiddleware = async (req, res, next) => {
       hasActiveSubscription: hasActiveSubscription(user),
       defaultSenderName: user.defaultSenderName || user.companyName,
       defaultSenderEmail: user.defaultSenderEmail || user.email,
+      billingAddress: normalizeBillingAddress(user.billingAddress),
+      customerGstin: normalizeGstin(user.customerGstin),
+      billingProfileComplete: hasCompleteBillingProfile(user),
       tokenVersion: user.tokenVersion,
       createdAt: user.createdAt,
     };
